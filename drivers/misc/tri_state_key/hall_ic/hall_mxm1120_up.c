@@ -920,6 +920,7 @@ static int tri_key_m1120_i2c_drv_probe(struct i2c_client *client)
 	mutex_init(&p_data->mtx.enable);
 	mutex_init(&p_data->mtx.data);
 	p_data->power_enabled = false;
+	p_data->irq_gpio = -EINVAL;
 	TRI_KEY_LOG("init mutex variable\n");
 	/*(3) config i2c client*/
 	if (!i2c_check_functionality(client->adapter, I2C_FUNC_I2C)) {
@@ -936,8 +937,7 @@ static int tri_key_m1120_i2c_drv_probe(struct i2c_client *client)
 
 	err = m1120_power_init(p_data);
 	if (err) {
-		TRI_KEY_ERR("Failed to get sensor regulators\n");
-		err = -EINVAL;
+		TRI_KEY_ERR("Failed to get sensor regulators: %d\n", err);
 		goto error_1;
 	}
 	err = m1120_power_ctl(p_data, true);
@@ -960,8 +960,7 @@ static int tri_key_m1120_i2c_drv_probe(struct i2c_client *client)
 		TRI_KEY_LOG("Use client->dev.of_node\n");
 		err = tri_key_m1120_parse_dt(&client->dev, p_data);
 		if (err) {
-			TRI_KEY_ERR("Failed to parse device tree\n");
-			err = -EINVAL;
+			TRI_KEY_ERR("Failed to parse device tree: %d\n", err);
 			goto error_1;
 		}
 	}

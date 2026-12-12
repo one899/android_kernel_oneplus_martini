@@ -605,24 +605,16 @@ static irqreturn_t ist8801_down_irq_handler(int irq, void *dev_id)
 	return IRQ_HANDLED;
 }
 
-static int ist8801_setup_eint(struct ist8801_data_t *ist8801_data)
+static int ist8801_setup_eint(struct ist8801_data_t *data)
 {
-	int ret = 0;
+	int ret;
 
-	if (gpio_is_valid(ist8801_data->irq_gpio)) {
-		ret = gpio_request(ist8801_data->irq_gpio, "ist8801_down_irq");
-		if (ret)
-			TRI_KEY_LOG("unable to request gpio [%d]\n",
-			ist8801_data->irq_gpio);
-		else {
-			ret = gpio_direction_input(ist8801_data->irq_gpio);
-			msleep(50);
-			ist8801_data->irq = gpio_to_irq(ist8801_data->irq_gpio);
-		}
-	}
-	TRI_KEY_ERR("GPIO %d irq:%d\n", ist8801_data->irq_gpio,
-			ist8801_data->irq);
-
+	ret = devm_gpio_request_one(data->dev, data->irq_gpio, GPIOF_IN, "ist8801_hall");
+	if (ret)
+		return dev_err_probe(data->dev, ret, "Hall IRQ GPIO request failed\n");
+	data->irq = gpio_to_irq(data->irq_gpio);
+	if (data->irq <= 0)
+		return data->irq ? data->irq : -EINVAL;
 	return 0;
 }
 
@@ -905,62 +897,37 @@ static int ist8801_reset_device(struct ist8801_data_t *ist8801_data)
 static int ist8801_parse_dts(struct device *dev, struct ist8801_data_t *p_data)
 {
 	struct device_node *np = dev->of_node;
-	int rc = 0;
-	uint32_t data_range;
-	uint32_t value;
+	u32 value;
+	int ret;
 
-	rc = of_property_read_u32(np, "data-range", &data_range);
-	if (rc) {
-		p_data->reg.map.range = IST8801_SENSITIVITY_TYPE;
-		TRI_KEY_LOG("use default value:0x%x\n",
-				p_data->reg.map.range);
-	} else {
-		p_data->reg.map.range = (uint8_t)data_range;
-		TRI_KEY_LOG("data-range is 0x%x\n", p_data->reg.map.range);
-	}
-
+	p_data->reg.map.range = IST8801_SENSITIVITY_TYPE;
+	if (!of_property_read_u32(np, "data-range", &value))
+		p_data->reg.map.range = value;
 	p_data->irq_gpio = of_get_named_gpio(np, "dhall,irq-gpio", 0);
-
-	p_data->power_2v8 = regulator_get(&p_data->client->dev, "vdd");
-	if (IS_ERR_OR_NULL(p_data->power_2v8)) {
-		TRI_KEY_ERR("Regulator get failed vdd_2v8\n");
-		goto err;
-	}
-
-	p_data->power_1v8 = regulator_get(&p_data->client->dev, "vio");
-	if (IS_ERR_OR_NULL(p_data->power_1v8)) {
-		TRI_KEY_ERR("Regulator get failed vcc_1v8\n");
-		goto err;
-	}
-
-	p_data->pctrl = devm_pinctrl_get(&p_data->client->dev);
-	if (IS_ERR_OR_NULL(p_data->pctrl)) {
-		TRI_KEY_ERR("failed to get pinctrl\n");
-		goto err;
-	}
-
-	p_data->irq_state = pinctrl_lookup_state(p_data->pctrl,
-		"ist8801_hall_down_active");
-	if (IS_ERR_OR_NULL(p_data->irq_state)) {
-		rc = PTR_ERR(p_data->irq_state);
-		TRI_KEY_ERR("pinctrl_lookup_state, err:%d\n", rc);
-		goto err;
-	} else {
-		pinctrl_select_state(p_data->pctrl, p_data->irq_state);
-	}
-
+	if (p_data->irq_gpio < 0)
+		return dev_err_probe(dev, p_data->irq_gpio, "Hall IRQ GPIO unavailable\n");
+	p_data->power_2v8 = devm_regulator_get(dev, "vdd");
+	if (IS_ERR(p_data->power_2v8))
+		return dev_err_probe(dev, PTR_ERR(p_data->power_2v8), "Hall vdd unavailable\n");
+	p_data->power_1v8 = devm_regulator_get(dev, "vio");
+	if (IS_ERR(p_data->power_1v8))
+		return dev_err_probe(dev, PTR_ERR(p_data->power_1v8), "Hall vio unavailable\n");
+	p_data->pctrl = devm_pinctrl_get(dev);
+	if (IS_ERR(p_data->pctrl))
+		return dev_err_probe(dev, PTR_ERR(p_data->pctrl), "Hall pinctrl unavailable\n");
+	p_data->irq_state = pinctrl_lookup_state(p_data->pctrl, "ist8801_hall_down_active");
+	if (IS_ERR(p_data->irq_state))
+		return dev_err_probe(dev, PTR_ERR(p_data->irq_state), "Hall IRQ state unavailable\n");
+	ret = pinctrl_select_state(p_data->pctrl, p_data->irq_state);
+	if (ret)
+		return dev_err_probe(dev, ret, "Hall IRQ state selection failed\n");
 	p_data->enable_hidden = of_property_read_bool(np, "hall,bias_support");
 	if (p_data->enable_hidden) {
-		rc = of_property_read_u32(np, "hall,bias-ratio", &value);
-		if (rc)
-			p_data->bias_ratio = 100;
-		else
-			p_data->bias_ratio = value;
+		p_data->bias_ratio = 100;
+		of_property_read_u32(np, "hall,bias-ratio", &p_data->bias_ratio);
 	}
 	return 0;
-err:
-	return rc;
-};
+}
 
 struct dhall_operations  ist8801_down_ops = {
 	.get_data  = ist8801_get_data,
@@ -1013,14 +980,17 @@ static int ist8801_i2c_probe(struct i2c_client *client)
 	if (client->dev.of_node) {
 		err = ist8801_parse_dts(&client->dev, p_data);
 		if (err)
-			TRI_KEY_ERR("failed to parse device tree\n");
+			goto fail;
 	}
 	ist8801_reconfig(p_data);
 
 	err = ist8801_set_power(p_data, 1);
+	if (err)
+		goto fail;
 
 	dev_id = ist8801_get_id(p_data);
 	if (dev_id != IST8801_VAL_DID) {
+		err = -ENODEV;
 		TRI_KEY_ERR("current device id(0x%02x)", dev_id,
 			"is not ist8801 device id(0x%02x)\n",
 			IST8801_VAL_DID);
@@ -1034,6 +1004,8 @@ static int ist8801_i2c_probe(struct i2c_client *client)
 	}
 
 	err = ist8801_setup_eint(p_data);
+	if (err)
+		goto fail;
 
 	g_ist8801_data->source = wakeup_source_register(&client->dev, dev_name(&client->dev));
 
@@ -1043,12 +1015,14 @@ static int ist8801_i2c_probe(struct i2c_client *client)
 	return 0;
 fail:
 	TRI_KEY_LOG("fail.\n");
-	if (gpio_is_valid(p_data->irq_gpio))
-		gpio_free(p_data->irq_gpio);
+	if (p_data->is_power_on)
+		ist8801_set_power(p_data, false);
+	g_ist8801_data = NULL;
+	i2c_set_clientdata(client, NULL);
 
 	devm_kfree(&client->dev, p_data);
 	kfree(hall_dev);
-	return -ENXIO;
+	return err;
 }
 
 static void ist8801_i2c_remove(struct i2c_client *client)

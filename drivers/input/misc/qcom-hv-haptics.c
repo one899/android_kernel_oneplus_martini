@@ -26,6 +26,8 @@
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 #include <linux/slab.h>
+#include <linux/proc_fs.h>
+#include <linux/compat.h>
 #include <linux/vmalloc.h>
 #include <linux/types.h>
 #include <linux/uaccess.h>
@@ -2413,6 +2415,46 @@ static int haptics_convert_sample_period(struct haptics_chip *chip,
 	return period;
 }
 
+
+static unsigned int martini_haptic_style;
+static struct proc_dir_entry *martini_haptic_proc;
+
+static ssize_t martini_haptic_style_read(struct file *file, char __user *buf,
+				       size_t count, loff_t *pos)
+{
+	char value[3];
+	int len = scnprintf(value, sizeof(value), "%u\n",
+			    READ_ONCE(martini_haptic_style));
+
+	return simple_read_from_buffer(buf, count, pos, value, len);
+}
+
+static ssize_t martini_haptic_style_write(struct file *file,
+					const char __user *buf,
+					size_t count, loff_t *pos)
+{
+	unsigned int style;
+	int ret = kstrtouint_from_user(buf, count, 0, &style);
+
+	if (ret)
+		return ret;
+	if (style > 1)
+		return -EINVAL;
+	WRITE_ONCE(martini_haptic_style, style);
+	return count;
+}
+
+static const struct proc_ops martini_haptic_style_ops = {
+	.proc_read = martini_haptic_style_read,
+	.proc_write = martini_haptic_style_write,
+	.proc_lseek = default_llseek,
+};
+
+static u32 martini_haptic_strength(u32 strength)
+{
+	return READ_ONCE(martini_haptic_style) ? strength * 3 / 4 : strength;
+}
+
 static int haptics_load_custom_effect(struct haptics_chip *chip,
 			s16 __user *data, u32 length, s16 magnitude)
 {
@@ -2481,7 +2523,7 @@ static int haptics_load_custom_effect(struct haptics_chip *chip,
 
 	play->effect = chip->custom_effect;
 	play->brake = NULL;
-	play->vmax_mv = (magnitude * chip->custom_effect->vmax_mv) / 0x7fff;
+	play->vmax_mv = martini_haptic_strength((magnitude * chip->custom_effect->vmax_mv) / 0x7fff);
 	rc = haptics_set_vmax_mv(chip, play->vmax_mv);
 	if (rc < 0)
 		goto cleanup;
@@ -2566,7 +2608,7 @@ static int haptics_load_periodic_effect(struct haptics_chip *chip,
 		goto unlock;
 	}
 
-	play->vmax_mv = (magnitude * chip->effects[i].vmax_mv) / 0x7fff;
+	play->vmax_mv = martini_haptic_strength((magnitude * chip->effects[i].vmax_mv) / 0x7fff);
 	rc = haptics_load_predefined_effect(chip, &chip->effects[i]);
 	if (rc < 0) {
 		dev_err(chip->dev, "Play predefined effect%d failed, rc=%d\n",
@@ -2666,7 +2708,7 @@ static int haptics_upload_effect(struct input_dev *dev,
 	switch (effect->type) {
 	case FF_CONSTANT:
 		length_us = effect->replay.length * USEC_PER_MSEC;
-		level = effect->u.constant.level;
+		level = martini_haptic_strength(effect->u.constant.level);
 		tmp = get_direct_play_max_amplitude(chip);
 		tmp *= level;
 		amplitude = tmp / 0x7fff;
@@ -2855,7 +2897,7 @@ static void haptics_set_gain(struct input_dev *dev, u16 gain)
 	if (chip->play.pattern_src == DIRECT_PLAY) {
 		amplitude = get_direct_play_max_amplitude(chip);
 		amplitude *= gain;
-		amplitude /= 0x7fff;
+		amplitude = martini_haptic_strength(amplitude / 0x7fff);
 
 		dev_dbg(chip->dev, "Set amplitude: %#x\n", amplitude);
 		haptics_set_direct_play(chip, (u8)amplitude);
@@ -2870,7 +2912,7 @@ static void haptics_set_gain(struct input_dev *dev, u16 gain)
 	if (chip->clamp_at_5v && (vmax_mv > CLAMPED_VMAX_MV))
 		vmax_mv = CLAMPED_VMAX_MV;
 
-	play->vmax_mv = ((u32)(gain * vmax_mv)) / 0x7fff;
+	play->vmax_mv = martini_haptic_strength(((u32)(gain * vmax_mv)) / 0x7fff);
 	haptics_set_vmax_mv(chip, play->vmax_mv);
 }
 
@@ -5647,7 +5689,7 @@ static long richtap_file_unlocked_ioctl(struct file *file, unsigned int cmd, uns
 	case RICHTAP_SETTING_GAIN:
 		if (arg > 0x80)
 			arg = 0x80;
-		chip->play.vmax_mv = chip->config.fifo_vmax_mv * arg/ 128;
+		chip->play.vmax_mv = martini_haptic_strength(chip->config.fifo_vmax_mv * arg / 128);
 		haptics_set_vmax_mv(chip, chip->play.vmax_mv);
 		break;
 	case RICHTAP_STREAM_MODE:
@@ -5723,6 +5765,9 @@ static const struct file_operations fops = {
 	.write = richtap_file_write,
 	.mmap = richtap_file_mmap,
 	.unlocked_ioctl = richtap_file_unlocked_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = compat_ptr_ioctl,
+#endif
 	.open = richtap_file_open,
 	.release = richtap_file_release,
 };
@@ -6033,6 +6078,15 @@ static int haptics_probe(struct platform_device *pdev)
 	if (rc < 0)
 		dev_err(chip->dev, "Creating debugfs failed, rc=%d\n", rc);
 #endif
+	martini_haptic_proc = proc_mkdir("vibrator", NULL);
+	if (martini_haptic_proc) {
+		struct proc_dir_entry *entry;
+
+		entry = proc_create("touch_style", 0664, martini_haptic_proc,
+				    &martini_haptic_style_ops);
+		if (entry)
+			proc_set_user(entry, KUIDT_INIT(1000), KGIDT_INIT(1000));
+	}
 	return 0;
 
 #ifdef RICHTAP_FOR_PMIC_ENABLE
@@ -6050,6 +6104,9 @@ static void haptics_remove(struct platform_device *pdev)
 
 	if (chip->pbs_node)
 		of_node_put(chip->pbs_node);
+
+	proc_remove(martini_haptic_proc);
+	martini_haptic_proc = NULL;
 
 	class_unregister(&chip->hap_class);
 #ifdef CONFIG_DEBUG_FS

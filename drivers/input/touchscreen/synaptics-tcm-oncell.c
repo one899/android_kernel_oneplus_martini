@@ -30,6 +30,7 @@
 #define TCM_TOUCH_REPORT 0x11
 #define TCM_IDENTIFY 0x02
 #define TCM_APP_INFO 0x20
+#define TCM_SET_DYNAMIC_CONFIG 0x24
 #define TCM_SET_REPORT_CONFIG 0x26
 #define TCM_GET_REPORT_CONFIG 0x25
 #define TCM_ENABLE_REPORT 0x05
@@ -44,6 +45,7 @@
 #define TCM_MAX_READ_SIZE 256
 #define TCM_BUFFER_SIZE 4096
 #define TCM_MAX_CONFIG 1024
+
 
 struct s3908 {
 	struct i2c_client *client;
@@ -65,6 +67,174 @@ struct s3908 {
 	bool stopping;
 	bool irq_stopped;
 };
+
+
+/* Martini native 6.18 Touch-to-Render CPU boost + full ColorOS /proc/touchpanel/ ABI */
+#include <linux/cpufreq.h>
+#include <linux/pm_qos.h>
+#include <linux/proc_fs.h>
+#include <linux/seq_file.h>
+
+static struct s3908 *g_martini_ts;
+static struct freq_qos_request martini_tb_req[3];
+static bool martini_tb_ready;
+static struct delayed_work martini_tb_release_work;
+static unsigned long martini_tb_last_jiffies;
+
+static const unsigned int martini_tb_cpus[3] = { 0, 4, 7 };
+static const s32 martini_tb_freqs_normal[3] = { 1324800, 1555200, 1804800 };
+static const s32 martini_tb_freqs_game[3]   = { 1555200, 1996800, 2380800 };
+
+static struct proc_dir_entry *g_tp_proc_dir;
+static u32 g_tp_game_switch = 1;
+static u32 g_tp_smooth_level = 3;
+static u32 g_tp_sensitive_level = 3;
+static u32 g_tp_limit_enable;
+static u32 g_tp_direction;
+static u32 g_tp_double_tap;
+static u32 g_tp_fp_enable = 1;
+static u16 g_tp_last_x, g_tp_last_y;
+
+static int s3908_command(struct s3908 *ts, u8 cmd, const u8 *payload, size_t len);
+
+static int martini_s3908_set_dc(struct s3908 *ts, u8 id, u16 val)
+{
+	u8 payload[3] = { id, val & 0xff, (val >> 8) & 0xff };
+	int ret;
+
+	if (!ts || ts->stopping)
+		return -ENODEV;
+	mutex_lock(&ts->lock);
+	ret = s3908_command(ts, TCM_SET_DYNAMIC_CONFIG, payload, sizeof(payload));
+	mutex_unlock(&ts->lock);
+	return ret;
+}
+
+static void martini_tb_init_once(void)
+{
+	int i;
+
+	if (martini_tb_ready)
+		return;
+	for (i = 0; i < 3; i++) {
+		struct cpufreq_policy *pol = cpufreq_cpu_get(martini_tb_cpus[i]);
+		if (pol) {
+			freq_qos_add_request(&pol->constraints, &martini_tb_req[i],
+					     FREQ_QOS_MIN, FREQ_QOS_MIN_DEFAULT_VALUE);
+			cpufreq_cpu_put(pol);
+		}
+	}
+	martini_tb_ready = true;
+}
+
+static void martini_tb_release_fn(struct work_struct *work)
+{
+	int i;
+
+	if (!martini_tb_ready)
+		return;
+	for (i = 0; i < 3; i++)
+		if (martini_tb_req[i].qos)
+			freq_qos_update_request(&martini_tb_req[i], FREQ_QOS_MIN_DEFAULT_VALUE);
+}
+
+static void martini_tb_kick(void)
+{
+	unsigned long now = jiffies;
+	const s32 *freqs = g_tp_game_switch ? martini_tb_freqs_game : martini_tb_freqs_normal;
+	unsigned int hold_ms = g_tp_game_switch ? 180 : (80 + g_tp_smooth_level * 20);
+	int i;
+
+	if (!martini_tb_ready) {
+		INIT_DELAYED_WORK(&martini_tb_release_work, martini_tb_release_fn);
+		martini_tb_init_once();
+	}
+	if (time_after(now, martini_tb_last_jiffies + msecs_to_jiffies(40))) {
+		martini_tb_last_jiffies = now;
+		for (i = 0; i < 3; i++)
+			if (martini_tb_req[i].qos)
+				freq_qos_update_request(&martini_tb_req[i], freqs[i]);
+	}
+	mod_delayed_work(system_highpri_wq, &martini_tb_release_work, msecs_to_jiffies(hold_ms));
+}
+
+#define DEFINE_TP_PROC_U32(fname, var, dc_id_expr, dc_val_expr) \
+static int tp_##fname##_show(struct seq_file *m, void *v) \
+{ \
+	seq_printf(m, "%u\n", var); \
+	return 0; \
+} \
+static int tp_##fname##_open(struct inode *inode, struct file *file) \
+{ \
+	return single_open(file, tp_##fname##_show, NULL); \
+} \
+static ssize_t tp_##fname##_write(struct file *file, const char __user *buf, \
+				  size_t count, loff_t *ppos) \
+{ \
+	char kbuf[32]; \
+	u32 val = 0; \
+	u8 dc_id = (dc_id_expr); \
+	if (count >= sizeof(kbuf)) \
+		return -EINVAL; \
+	if (copy_from_user(kbuf, buf, count)) \
+		return -EFAULT; \
+	kbuf[count] = '\0'; \
+	if (kstrtou32(strim(kbuf), 0, &val)) \
+		return -EINVAL; \
+	var = val; \
+	if (dc_id && g_martini_ts) \
+		martini_s3908_set_dc(g_martini_ts, dc_id, (dc_val_expr)); \
+	return count; \
+} \
+static const struct proc_ops tp_##fname##_fops = { \
+	.proc_open = tp_##fname##_open, \
+	.proc_read = seq_read, \
+	.proc_write = tp_##fname##_write, \
+	.proc_lseek = seq_lseek, \
+	.proc_release = single_release, \
+}
+
+DEFINE_TP_PROC_U32(game_switch_enable, g_tp_game_switch, 0xc6, val ? 2 : 1);
+DEFINE_TP_PROC_U32(smooth_level, g_tp_smooth_level, 0xc9, (u16)val);
+DEFINE_TP_PROC_U32(sensitive_level, g_tp_sensitive_level, 0xca, (u16)val);
+DEFINE_TP_PROC_U32(oplus_tp_limit_enable, g_tp_limit_enable, 0x0b, (u16)val);
+DEFINE_TP_PROC_U32(oplus_tp_direction, g_tp_direction, 0, 0);
+DEFINE_TP_PROC_U32(double_tap_enable, g_tp_double_tap, 0, 0);
+DEFINE_TP_PROC_U32(fp_enable, g_tp_fp_enable, 0, 0);
+
+static int tp_coordinate_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "0,%u:%u,0:0,0:0,0:0,0:0,0:0\n", g_tp_last_x, g_tp_last_y);
+	return 0;
+}
+static int tp_coordinate_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, tp_coordinate_show, NULL);
+}
+static const struct proc_ops tp_coordinate_fops = {
+	.proc_open = tp_coordinate_open,
+	.proc_read = seq_read,
+	.proc_lseek = seq_lseek,
+	.proc_release = single_release,
+};
+
+static void martini_tp_proc_init(struct s3908 *ts)
+{
+	g_martini_ts = ts;
+	if (g_tp_proc_dir)
+		return;
+	g_tp_proc_dir = proc_mkdir("touchpanel", NULL);
+	if (!g_tp_proc_dir)
+		return;
+	proc_create("game_switch_enable", 0666, g_tp_proc_dir, &tp_game_switch_enable_fops);
+	proc_create("smooth_level", 0666, g_tp_proc_dir, &tp_smooth_level_fops);
+	proc_create("sensitive_level", 0666, g_tp_proc_dir, &tp_sensitive_level_fops);
+	proc_create("oplus_tp_limit_enable", 0666, g_tp_proc_dir, &tp_oplus_tp_limit_enable_fops);
+	proc_create("oplus_tp_direction", 0666, g_tp_proc_dir, &tp_oplus_tp_direction_fops);
+	proc_create("double_tap_enable", 0666, g_tp_proc_dir, &tp_double_tap_enable_fops);
+	proc_create("fp_enable", 0666, g_tp_proc_dir, &tp_fp_enable_fops);
+	proc_create("coordinate", 0444, g_tp_proc_dir, &tp_coordinate_fops);
+}
 
 static int s3908_recv(struct s3908 *ts)
 {
@@ -278,6 +448,7 @@ static void s3908_release_contacts(struct s3908 *ts)
 		return;
 	input_mt_sync_frame(ts->input);
 	input_sync(ts->input);
+	martini_tb_kick();
 }
 
 static int s3908_configure(struct s3908 *ts)
@@ -353,7 +524,33 @@ static int s3908_configure(struct s3908 *ts)
 		dev_err(&ts->client->dev, "TCM report configuration readback mismatch\n");
 		return -EPROTO;
 	}
-	return s3908_command(ts, TCM_ENABLE_REPORT, &report, 1);
+	ret = s3908_command(ts, TCM_ENABLE_REPORT, &report, 1);
+	if (ret)
+		return ret;
+
+	/* Martini S3908: disable doze sleep & enable high report rate (600 Hz) */
+	{
+		static const struct { u8 id; u16 val; const char *name; } dc_cfg[] = {
+			{ 0x01, 1, "no_doze" },
+			{ 0xc6, 2, "report_rate_600hz" },
+			{ 0xcb, 1, "game_mode" },
+		};
+		int d;
+
+		for (d = 0; d < ARRAY_SIZE(dc_cfg); d++) {
+			u8 payload[3] = {
+				dc_cfg[d].id,
+				dc_cfg[d].val & 0xff,
+				(dc_cfg[d].val >> 8) & 0xff,
+			};
+			int dret = s3908_command(ts, TCM_SET_DYNAMIC_CONFIG,
+						 payload, sizeof(payload));
+			dev_info(&ts->client->dev, "S3908 DC %s (0x%02x=%u): ret=%d\n",
+				 dc_cfg[d].name, dc_cfg[d].id, dc_cfg[d].val, dret);
+		}
+	}
+	martini_tp_proc_init(ts);
+	return 0;
 }
 
 static void s3908_reset(struct s3908 *ts)

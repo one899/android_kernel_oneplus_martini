@@ -1088,6 +1088,7 @@ static ssize_t proc_hall_data_read(struct file *file, char __user *user_buf,
 static const struct proc_ops proc_hall_data_ops = {
 	.proc_read  = proc_hall_data_read,
 	.proc_open  = simple_open,
+	.proc_lseek = default_llseek,
 
 };
 
@@ -1112,6 +1113,7 @@ static ssize_t proc_tri_state_read(struct file *file, char __user *user_buf,
 static const struct proc_ops proc_tri_state_ops = {
 	.proc_read  = proc_tri_state_read,
 	.proc_open  = simple_open,
+	.proc_lseek = default_llseek,
 
 };
 
@@ -1176,6 +1178,7 @@ static const struct proc_ops proc_hall_data_calib_ops = {
 	.proc_write = proc_hall_data_calib_write,
 	.proc_read  = proc_hall_data_calib_read,
 	.proc_open  = simple_open,
+	.proc_lseek = default_llseek,
 
 };
 
@@ -1217,6 +1220,7 @@ static const struct proc_ops proc_hall_debug_info_ops = {
 	.proc_write = proc_hall_debug_info_write,
 	.proc_read  = proc_hall_debug_info_read,
 	.proc_open  = simple_open,
+	.proc_lseek = default_llseek,
 
 };
 
@@ -1243,6 +1247,7 @@ static ssize_t proc_hall_enable_irq_write(struct file *file, const char __user *
 static const struct proc_ops proc_hall_enable_irq_ops = {
 	.proc_write = proc_hall_enable_irq_write,
 	.proc_open  = simple_open,
+	.proc_lseek = default_llseek,
 
 };
 
