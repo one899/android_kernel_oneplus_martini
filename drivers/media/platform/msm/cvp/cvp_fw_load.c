@@ -167,7 +167,11 @@ int load_cvp_fw_impl(struct iris_hfi_device *device)
 int unload_cvp_fw_impl(struct iris_hfi_device *device)
 {
 #ifdef CVP_MDT_ENABLED
-	qcom_scm_pas_shutdown(device->resources.fw.cookie);
+	int rc = qcom_scm_pas_shutdown(device->resources.fw.cookie);
+
+	pr_info("CVP_FW: PAS shutdown rc=%d\n", rc);
+	if (rc)
+		return rc;
 	device->resources.fw.cookie = 0;
 #else
 	subsystem_put(device->resources.fw.cookie);

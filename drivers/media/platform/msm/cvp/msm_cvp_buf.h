@@ -72,6 +72,8 @@ struct msm_cvp_smem {
 	u32 bitmap_index;
 	u32 flags;
 	u32 ion_flags;
+	phys_addr_t protected_phys;
+	u64 protected_vmids;
 	struct cvp_dma_mapping_info mapping_info;
 };
 

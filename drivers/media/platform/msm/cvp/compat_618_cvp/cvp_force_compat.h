@@ -65,9 +65,11 @@ static inline struct dma_buf *cvp_ion_alloc_compat(size_t len,
 	struct dma_heap *heap = NULL;
 	struct dma_buf *dbuf;
 
-	if (!(flags & ION_FLAG_CACHED))
+	if (flags & ION_FLAG_SECURE)
+		heap = dma_heap_find("default_cma_region");
+	else if (!(flags & ION_FLAG_CACHED))
 		heap = dma_heap_find("system-uncached");
-	if (IS_ERR_OR_NULL(heap))
+	if (IS_ERR_OR_NULL(heap) && !(flags & ION_FLAG_SECURE))
 		heap = dma_heap_find("system");
 	if (IS_ERR_OR_NULL(heap))
 		return ERR_PTR(-ENODEV);

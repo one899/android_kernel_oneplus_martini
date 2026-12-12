@@ -149,6 +149,7 @@ static int iris_init_resources(struct iris_core *core)
 static int iris_register_video_device(struct iris_core *core, enum domain_type type)
 {
 	struct video_device *vdev;
+	int nr = -1;
 	int ret;
 
 	vdev = video_device_alloc();
@@ -174,7 +175,10 @@ static int iris_register_video_device(struct iris_core *core, enum domain_type t
 		goto err_vdev_release;
 	}
 
-	ret = video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+	if (of_machine_is_compatible("oneplus,martini"))
+		nr = type == DECODER ? 32 : 33;
+
+	ret = video_register_device(vdev, VFL_TYPE_VIDEO, nr);
 	if (ret)
 		goto err_vdev_release;
 
@@ -357,178 +361,6 @@ static const struct of_device_id iris_dt_match[] = {
 	{
 		.compatible = "qcom,qcs8300-iris",
 		.data = &qcs8300_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
-	},
-	{
-		.compatible = "qcom,sm8350-iris",
-		.data = &sm8250_data,
 	},
 	{
 		.compatible = "qcom,sm8350-iris",

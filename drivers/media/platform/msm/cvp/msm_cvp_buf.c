@@ -957,7 +957,12 @@ int cvp_release_arp_buffers(struct msm_cvp_inst *inst)
 			"%s: %x : fd %d %s size %d",
 			"free arp", hash32_ptr(inst->session), buf->fd,
 			smem->dma_buf->name, buf->size);
-			msm_cvp_smem_free(smem);
+			rc = msm_cvp_smem_free(smem);
+			if (rc) {
+				list_add_tail(&buf->list, &inst->persistbufs.list);
+				mutex_unlock(&inst->persistbufs.lock);
+				return rc;
+			}
 			kmem_cache_free(cvp_driver->smem_cache, smem);
 		}
 		buf->smem = NULL;

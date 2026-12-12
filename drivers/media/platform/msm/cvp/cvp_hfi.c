@@ -2212,7 +2212,8 @@ static void __set_default_sys_properties(struct iris_hfi_device *device)
 {
 	if (__sys_set_debug(device, msm_cvp_fw_debug))
 		dprintk(CVP_WARN, "Setting fw_debug msg ON failed\n");
-	if (__sys_set_power_control(device, msm_cvp_fw_low_power_mode))
+	if (__sys_set_power_control(device, device->res->sw_power_collapsible &&
+				    msm_cvp_fw_low_power_mode))
 		dprintk(CVP_WARN, "Setting h/w power collapse ON failed\n");
 }
 
@@ -3724,7 +3725,7 @@ static int __enable_hw_power_collapse(struct iris_hfi_device *device)
 {
 	int rc = 0;
 
-	if (!msm_cvp_fw_low_power_mode) {
+	if (!device->res->sw_power_collapsible || !msm_cvp_fw_low_power_mode) {
 		dprintk(CVP_PWR, "Not enabling hardware power collapse\n");
 		return 0;
 	}
@@ -4314,7 +4315,9 @@ static int __load_fw(struct iris_hfi_device *device)
 	int rc = 0;
 
 	/* Initialize resources */
-	rc = __init_resources(device, device->res);
+	/* Retained resources are reused after a successful PAS shutdown. */
+	rc = device->sys_init_capabilities ? 0 :
+		__init_resources(device, device->res);
 	if (rc) {
 		dprintk(CVP_ERR, "Failed to init resources: %d\n", rc);
 		goto fail_init_res;
@@ -4364,8 +4367,13 @@ static void __unload_fw(struct iris_hfi_device *device)
 	if (device->state != IRIS_STATE_DEINIT)
 		flush_workqueue(device->iris_pm_workq);
 
-	pr_info("CVP_INIT: R266 __unload_fw skipping deinit_resources\n");
+	/* Firmware must stop before its shared queues can be unmapped. */
+	if (unload_cvp_fw_impl(device)) {
+		pr_err("CVP_FW: shutdown failed, retaining shared queues\n");
+		return;
+	}
 	__interface_queues_release(device);
+	/* Keep the existing clock/power votes until collapse is ported. */
 
 	dprintk(CVP_WARN, "Firmware unloaded\n");
 }

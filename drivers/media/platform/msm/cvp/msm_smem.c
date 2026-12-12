@@ -15,6 +15,7 @@
 #include "msm_cvp_debug.h"
 #include "msm_cvp_resources.h"
 #include "cvp_core_hfi.h"
+#include <linux/firmware/qcom/qcom_scm.h>
 
 
 static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
@@ -26,6 +27,10 @@ static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
 	struct dma_buf_attachment *attach;
 	struct sg_table *table = NULL;
 	struct context_bank_info *cb = NULL;
+	struct scatterlist *sg;
+	dma_addr_t next_iova;
+	size_t mapped_size;
+	unsigned int segment;
 
 	if (!dbuf || !iova || !mapping_info) {
 		dprintk(CVP_ERR, "Invalid params: %pK, %pK, %pK\n",
@@ -87,9 +92,29 @@ static int msm_dma_get_device_address(struct dma_buf *dbuf, u32 align,
 			goto mem_map_sg_failed;
 		}
 
-		pr_info_ratelimited("CVP_MAP: buffer=%s bytes=%zu iova=%pad entries=%u secure=%u\n",
-			dbuf->name ? dbuf->name : "unnamed", dbuf->size,
-			iova, table->nents, !!(flags & SMEM_SECURE));
+		/* HFI accepts a base address, so every DMA segment must adjoin it. */
+		next_iova = *iova;
+		mapped_size = 0;
+		for_each_sgtable_dma_sg(table, sg, segment) {
+			if (!sg_dma_len(sg) || sg_dma_address(sg) != next_iova) {
+				pr_err("CVP_MAP: noncontiguous exporter=%s segment=%u address=%pad expected=%pad length=%u\n",
+					dbuf->exp_name, segment, &sg_dma_address(sg),
+					&next_iova, sg_dma_len(sg));
+				rc = -ERANGE;
+				goto mem_map_sg_failed;
+			}
+			mapped_size += sg_dma_len(sg);
+			next_iova += sg_dma_len(sg);
+		}
+		if (mapped_size < dbuf->size || next_iova - 1 > U32_MAX) {
+			pr_err("CVP_MAP: invalid extent bytes=%zu mapped=%zu end=%pad\n",
+				dbuf->size, mapped_size, &next_iova);
+			rc = -ERANGE;
+			goto mem_map_sg_failed;
+		}
+		pr_info_ratelimited("CVP_MAP: exporter=%s bytes=%zu iova=%pad mapped=%zu entries=%u original=%u secure=%u cb=%s\n",
+			dbuf->exp_name, dbuf->size, iova, mapped_size,
+			table->nents, table->orig_nents, !!(flags & SMEM_SECURE), cb->name);
 		mapping_info->dev = cb->dev;
 		mapping_info->domain = cb->domain;
 		mapping_info->table = table;
@@ -309,6 +334,30 @@ static int alloc_dma_mem(size_t size, u32 align, u32 flags, int map_kernel,
 			rc);
 		goto fail_device_address;
 	}
+	/* Internal ARP buffers are physically contiguous and inaccessible to HLOS. */
+	if (flags & SMEM_SECURE) {
+		struct sg_table *table = mem->mapping_info.table;
+		struct qcom_scm_vmperm target = {
+			.vmid = QCOM_SCM_VMID_CP_NON_PIXEL,
+			.perm = QCOM_SCM_PERM_RW,
+		};
+
+		if (!(flags & SMEM_NON_PIXEL) || map_kernel ||
+		    table->orig_nents != 1 || table->sgl->length < size) {
+			rc = -EINVAL;
+			goto fail_secure;
+		}
+		mem->protected_phys = sg_phys(table->sgl);
+		mem->protected_vmids = BIT_ULL(QCOM_SCM_VMID_HLOS);
+		rc = qcom_scm_assign_mem(mem->protected_phys, size,
+			&mem->protected_vmids, &target, 1);
+		pr_info("CVP_PROTECT: assign phys=%pa bytes=%zu iova=%pad vmids=%#llx rc=%d\n",
+			&mem->protected_phys, size, &iova, mem->protected_vmids, rc);
+		if (rc) {
+			mem->protected_vmids = 0;
+			goto fail_secure;
+		}
+	}
 	mem->device_addr = (u32)iova;
 	if ((dma_addr_t)mem->device_addr != iova) {
 		dprintk(CVP_ERR, "iova(%pa) truncated to %#x",
@@ -337,6 +386,8 @@ static int alloc_dma_mem(size_t size, u32 align, u32 flags, int map_kernel,
 		mem->kvaddr, mem->ion_flags, mem->flags);
 	return rc;
 
+fail_secure:
+	msm_dma_put_device_address(flags, &mem->mapping_info);
 fail_map:
 	if (map_kernel)
 		dma_buf_end_cpu_access(dbuf, DMA_BIDIRECTIONAL);
@@ -348,6 +399,21 @@ fail_shared_mem_alloc:
 
 static int free_dma_mem(struct msm_cvp_smem *mem)
 {
+	if (mem->protected_vmids) {
+		struct qcom_scm_vmperm target = {
+			.vmid = QCOM_SCM_VMID_HLOS,
+			.perm = QCOM_SCM_PERM_RWX,
+		};
+		int rc = qcom_scm_assign_mem(mem->protected_phys, mem->size,
+			&mem->protected_vmids, &target, 1);
+
+		pr_info("CVP_PROTECT: reclaim phys=%pa bytes=%u rc=%d\n",
+			&mem->protected_phys, mem->size, rc);
+		if (rc)
+			return rc;
+		mem->protected_vmids = 0;
+	}
+
 	dprintk(CVP_MEM,
 		"%s: dma_buf = %pK, device_addr = %x, size = %d, kvaddr = %pK, ion_flags = %#x\n",
 		__func__, mem->dma_buf, mem->device_addr, mem->size,
@@ -431,20 +497,16 @@ int msm_cvp_smem_cache_operations(struct dma_buf *dbuf,
 	switch (cache_op) {
 	case SMEM_CACHE_CLEAN:
 	case SMEM_CACHE_CLEAN_INVALIDATE:
-		rc = dma_buf_begin_cpu_access_partial(dbuf, DMA_BIDIRECTIONAL,
-				offset, size);
+		rc = dma_buf_begin_cpu_access(dbuf, DMA_BIDIRECTIONAL);
 		if (rc)
 			break;
-		rc = dma_buf_end_cpu_access_partial(dbuf, DMA_BIDIRECTIONAL,
-				offset, size);
+		rc = dma_buf_end_cpu_access(dbuf, DMA_BIDIRECTIONAL);
 		break;
 	case SMEM_CACHE_INVALIDATE:
-		rc = dma_buf_begin_cpu_access_partial(dbuf, DMA_TO_DEVICE,
-				offset, size);
+		rc = dma_buf_begin_cpu_access(dbuf, DMA_FROM_DEVICE);
 		if (rc)
 			break;
-		rc = dma_buf_end_cpu_access_partial(dbuf, DMA_FROM_DEVICE,
-				offset, size);
+		rc = dma_buf_end_cpu_access(dbuf, DMA_FROM_DEVICE);
 		break;
 	default:
 		dprintk(CVP_ERR, "%s: cache (%d) operation not supported\n",
@@ -482,14 +544,6 @@ struct context_bank_info *msm_cvp_smem_get_context_bank(bool is_secure,
 		}
 	}
 
-	if (!match) {
-		list_for_each_entry(cb, &res->context_banks, list) {
-			if (!cb->is_secure) {
-				match = cb;
-				break;
-			}
-		}
-	}
 	if (!match)
 		dprintk(CVP_ERR,
 			"%s: cb not found for ion_flags %x, is_secure %d\n",

@@ -1,0 +1,4 @@
+config MSM_VIDC_V4L2
+	bool "Qualcomm Lahaina vendor VIDC ABI"
+	depends on VIDEO_DEV && QCOM_SCM && IOMMU_SUPPORT
+	select VIDEOBUF2_V4L2
