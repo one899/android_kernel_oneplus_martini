@@ -361,7 +361,20 @@ static void dwc3_qcom_disable_wakeup_irq(int irq)
 	disable_irq_nosync(irq);
 }
 
-static void dwc3_qcom_disable_port_interrupts(struct dwc3_qcom_port *port)
+static bool dwc3_qcom_use_ss_phy_wake(struct dwc3_qcom *qcom)
+{
+	enum usb_device_speed max_speed;
+
+	if (!of_machine_is_compatible("oneplus,martini"))
+		return true;
+
+	/* The USB2-only controller has no active SuperSpeed PHY. */
+	max_speed = usb_get_maximum_speed(&qcom->dwc3->dev);
+	return max_speed == USB_SPEED_UNKNOWN || max_speed >= USB_SPEED_SUPER;
+}
+
+static void dwc3_qcom_disable_port_interrupts(struct dwc3_qcom_port *port,
+					     bool ss_phy_wake)
 {
 	dwc3_qcom_disable_wakeup_irq(port->qusb2_phy_irq);
 
@@ -375,10 +388,12 @@ static void dwc3_qcom_disable_port_interrupts(struct dwc3_qcom_port *port)
 		dwc3_qcom_disable_wakeup_irq(port->dm_hs_phy_irq);
 	}
 
-	dwc3_qcom_disable_wakeup_irq(port->ss_phy_irq);
+	if (ss_phy_wake)
+		dwc3_qcom_disable_wakeup_irq(port->ss_phy_irq);
 }
 
-static void dwc3_qcom_enable_port_interrupts(struct dwc3_qcom_port *port)
+static void dwc3_qcom_enable_port_interrupts(struct dwc3_qcom_port *port,
+					    bool ss_phy_wake)
 {
 	dwc3_qcom_enable_wakeup_irq(port->qusb2_phy_irq, 0);
 
@@ -405,23 +420,26 @@ static void dwc3_qcom_enable_port_interrupts(struct dwc3_qcom_port *port)
 					    IRQ_TYPE_EDGE_RISING);
 	}
 
-	dwc3_qcom_enable_wakeup_irq(port->ss_phy_irq, 0);
+	if (ss_phy_wake)
+		dwc3_qcom_enable_wakeup_irq(port->ss_phy_irq, 0);
 }
 
 static void dwc3_qcom_disable_interrupts(struct dwc3_qcom *qcom)
 {
+	bool ss_phy_wake = dwc3_qcom_use_ss_phy_wake(qcom);
 	int i;
 
 	for (i = 0; i < qcom->num_ports; i++)
-		dwc3_qcom_disable_port_interrupts(&qcom->ports[i]);
+		dwc3_qcom_disable_port_interrupts(&qcom->ports[i], ss_phy_wake);
 }
 
 static void dwc3_qcom_enable_interrupts(struct dwc3_qcom *qcom)
 {
+	bool ss_phy_wake = dwc3_qcom_use_ss_phy_wake(qcom);
 	int i;
 
 	for (i = 0; i < qcom->num_ports; i++)
-		dwc3_qcom_enable_port_interrupts(&qcom->ports[i]);
+		dwc3_qcom_enable_port_interrupts(&qcom->ports[i], ss_phy_wake);
 }
 
 static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
@@ -526,8 +544,10 @@ static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
 	struct dwc3_qcom *qcom = data;
 	struct dwc3	*dwc = platform_get_drvdata(qcom->dwc3);
 
-	if (of_machine_is_compatible("oneplus,martini"))
+	if (of_machine_is_compatible("oneplus,martini")) {
+		dev_info_ratelimited(qcom->dev, "Martini USB: PHY wake IRQ %d\n", irq);
 		pm_wakeup_event(qcom->dev, 1000);
+	}
 
 	/* If pm_suspended then let pm_resume take care of resuming h/w */
 	if (qcom->pm_suspended)
@@ -870,7 +890,8 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 
 	qcom->is_suspended = false;
 	if (of_machine_is_compatible("oneplus,martini"))
-		dev_info(dev, "Martini USB: peripheral PHY wake enabled\n");
+		dev_info(dev, "Martini USB: peripheral PHY wake enabled, SS wake=%u\n",
+			 dwc3_qcom_use_ss_phy_wake(qcom));
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
 	pm_runtime_forbid(dev);
