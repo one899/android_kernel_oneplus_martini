@@ -3155,12 +3155,20 @@ static int wcd938x_codec_set_jack(struct snd_soc_component *comp,
 {
 	struct wcd938x_priv *wcd = dev_get_drvdata(comp->dev);
 
+	int ret;
+
+	ret = pm_runtime_resume_and_get(comp->dev);
+	if (ret < 0)
+		return ret;
+
 	if (jack)
-		return wcd_mbhc_start(wcd->wcd_mbhc, &wcd->mbhc_cfg, jack);
+		ret = wcd_mbhc_start(wcd->wcd_mbhc, &wcd->mbhc_cfg, jack);
 	else
 		wcd_mbhc_stop(wcd->wcd_mbhc);
 
-	return 0;
+	pm_runtime_mark_last_busy(comp->dev);
+	pm_runtime_put_autosuspend(comp->dev);
+	return ret;
 }
 
 static const struct snd_soc_component_driver soc_codec_dev_wcd938x = {
@@ -3511,16 +3519,20 @@ static int wcd938x_probe(struct platform_device *pdev)
 
 	wcd938x_reset(wcd938x);
 
-	ret = component_master_add_with_match(dev, &wcd938x_comp_ops, match);
-	if (ret)
-		return ret;
-
+	/* Component binding can probe the codec synchronously. Enable runtime
+	 * PM first so its resume request also resumes the SoundWire suppliers.
+	 */
 	pm_runtime_set_autosuspend_delay(dev, 1000);
 	pm_runtime_use_autosuspend(dev);
-	pm_runtime_mark_last_busy(dev);
-	pm_runtime_set_active(dev);
+	pm_runtime_set_suspended(dev);
 	pm_runtime_enable(dev);
-	pm_runtime_idle(dev);
+
+	ret = component_master_add_with_match(dev, &wcd938x_comp_ops, match);
+	if (ret) {
+		pm_runtime_disable(dev);
+		pm_runtime_dont_use_autosuspend(dev);
+		return ret;
+	}
 
 	return 0;
 }

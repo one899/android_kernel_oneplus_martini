@@ -95,6 +95,8 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 		channels->min = channels->max = martini_tx_cdc_dma_tx3_ch;
 	else
 		channels->min = channels->max = 2;
+	if (cpu_dai->id == TERTIARY_MI2S_RX)
+		snd_mask_none(fmt); /* TFA9874 playback uses 32-bit slots. */
 	if (cpu_dai->id == TERTIARY_MI2S_RX || cpu_dai->id == TERTIARY_MI2S_TX)
 		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S24_LE);
 	else
