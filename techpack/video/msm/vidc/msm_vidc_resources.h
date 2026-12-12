@@ -218,4 +218,3 @@ static inline bool is_iommu_present(struct msm_vidc_platform_resources *res)
 }
 
 #endif
-
