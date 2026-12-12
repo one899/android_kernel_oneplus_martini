@@ -377,6 +377,12 @@ int cam_mem_mgr_cache_ops(struct cam_mem_cache_ops_cmd *cmd)
 	}
 
 	rc = dma_buf_get_flags(tbl.bufq[idx].dma_buf, &dmabuf_flag);
+	/* Imported buffers may support CPU sync without exposing ION flags. */
+	if (rc == -EOPNOTSUPP &&
+	    !(tbl.bufq[idx].flags & CAM_MEM_FLAG_PROTECTED_MODE)) {
+		dmabuf_flag = ION_FLAG_CACHED;
+		rc = 0;
+	}
 	if (rc) {
 		CAM_ERR(CAM_MEM, "cache get flags failed %d", rc);
 		goto end;
