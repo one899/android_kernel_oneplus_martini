@@ -17,7 +17,7 @@
 	};
 
 	martini-rf-cable {
-		pinctrl-0 = <0x1b8>;
+		pinctrl-0 = <0x1bd>;
 		pinctrl-names = "default";
 		cable-gpios = <0x39 0xa5 0x00>;
 		compatible = "oneplus,martini-rf-cable";
@@ -898,7 +898,56 @@
 				status = "okay";
 				phandle = <0x10f>;
 
+				hall@c {
+					magnachip,init-interval = <0xc8>;
+					dhall,id = <0x02>;
+					pinctrl-0 = <0x1bc>;
+					pinctrl-names = "downhall_tri_state_key_active";
+					dhall,irq-gpio = <0x39 0x33 0x00>;
+					vio-supply = <0x44>;
+					vdd-supply = <0x1b8>;
+					reg = <0x0c>;
+					compatible = "oplus,hall-mxm1120,down";
+				};
+
+				hall@d {
+					magnachip,init-interval = <0xc8>;
+					dhall,id = <0x01>;
+					pinctrl-0 = <0x1bb>;
+					pinctrl-names = "uphall_tri_state_key_active";
+					dhall,irq-gpio = <0x39 0x32 0x00>;
+					vio-supply = <0x44>;
+					vdd-supply = <0x1b8>;
+					reg = <0x0d>;
+					compatible = "oplus,hall-mxm1120,up";
+				};
+
+				hall@18 {
+					magnachip,init-interval = <0xc8>;
+					dhall,id = <0x02>;
+					pinctrl-0 = <0x1ba>;
+					pinctrl-names = "ist8801_hall_down_active";
+					dhall,irq-gpio = <0x39 0x33 0x00>;
+					vio-supply = <0x44>;
+					vdd-supply = <0x1b8>;
+					reg = <0x18>;
+					compatible = "oplus,hall-ist8801,down";
+				};
+
+				hall@19 {
+					magnachip,init-interval = <0xc8>;
+					dhall,id = <0x01>;
+					pinctrl-0 = <0x1b9>;
+					pinctrl-names = "ist8801_hall_up_active";
+					dhall,irq-gpio = <0x39 0x32 0x00>;
+					vio-supply = <0x44>;
+					vdd-supply = <0x1b8>;
+					reg = <0x19>;
+					compatible = "oplus,hall-ist8801,up";
+				};
+
 				nfc@28 {
+					irq-gpios = <0x39 0x57 0x00>;
 					compatible = "nxp,sn100t";
 					reg = <0x28>;
 					interrupt-parent = <0x39>;
@@ -3012,7 +3061,6 @@
 
 				panel@0 {
 					oneplus,diagnostic-max-brightness;
-					oneplus,diagnostic-force-60hz;
 					oneplus,oled-bias-pmic = <0x15f>;
 					compatible = "samsung,ams662zs01";
 					reg = <0x00>;
@@ -3237,6 +3285,157 @@
 				#address-cells = <0x01>;
 				#size-cells = <0x00>;
 				phandle = <0x15f>;
+
+				haptics@f000 {
+					qcom,vibrator-type = <0x257b>;
+					qcom,cal-data-restore;
+					qcom,old-steady-vmax-mv = <0x21fc>;
+					qcom,fifo-vmax-mv = <0x21fc>;
+					qcom,cl-vmax-mv = <0x500>;
+					status = "ok";
+					qcom,brake-sig-shape = <0x01>;
+					qcom,drv-sig-shape = <0x01>;
+					qcom,lra-period-us = <0x16fa>;
+					qcom,brake-pattern = [ff 3f 1f];
+					qcom,brake-mode = <0x01>;
+					qcom,vmax-mv = <0x500>;
+					interrupt-names = "fifo-empty";
+					interrupts = <0x03 0xf0 0x01 0x01>;
+					interrupt-parent = <0x15d>;
+					reg = <0xf000 0xf100 0xf200>;
+					compatible = "qcom,hv-haptics";
+
+					effect_364 {
+						qcom,wf-auto-res-disable;
+						qcom,wf-brake-pattern = [7f 3f 00];
+						qcom,wf-pattern-data = <0x9f 0x00 0x00 0xdf 0x00 0x00 0x1bf 0x00 0x00 0x00 0x02 0x00 0x7f 0x00 0x00 0x17f 0x00 0x00>;
+						qcom,wf-pattern-period-us = <0x16fa>;
+						qcom,wf-vmax-mv = <0xd48>;
+						qcom,effect-id = <0x16c>;
+					};
+
+					effect_12 {
+						qcom,wf-auto-res-disable;
+						qcom,wf-brake-pattern = [3f 1f 00];
+						qcom,wf-pattern-data = <0x5f 0x00 0x00 0x15f 0x00 0x00>;
+						qcom,wf-pattern-period-us = <0x16fa>;
+						qcom,wf-vmax-mv = <0x898>;
+						qcom,effect-id = <0x0c>;
+					};
+
+					effect_11 {
+						qcom,wf-auto-res-disable;
+						qcom,wf-brake-pattern = [3f 1f 00];
+						qcom,wf-pattern-data = <0x3f 0x01 0x00 0x6f 0x01 0x00 0x5f 0x01 0x00 0x2f 0x01 0x00>;
+						qcom,wf-pattern-period-us = <0x16fa>;
+						qcom,wf-vmax-mv = <0x960>;
+						qcom,effect-id = <0x0b>;
+					};
+
+					effect_10 {
+						qcom,wf-auto-res-disable;
+						qcom,wf-brake-pattern = [ff 7f 3f];
+						qcom,wf-pattern-data = <0xff 0x00 0x00 0x1ff 0x00 0x00 0x1ff 0x00 0x00 0x17f 0x00 0x00>;
+						qcom,wf-pattern-period-us = <0x16fa>;
+						qcom,wf-vmax-mv = <0x1388>;
+						qcom,effect-id = <0x0a>;
+					};
+
+					effect_9 {
+						qcom,wf-auto-res-disable;
+						qcom,wf-brake-pattern = [7f 3f 1f];
+						qcom,wf-pattern-data = <0xdf 0x01 0x00 0x1ff 0x00 0x00 0x00 0x03 0x00 0xff 0x01 0x00 0x1ff 0x01 0x00>;
+						qcom,wf-pattern-period-us = <0x189c>;
+						qcom,wf-vmax-mv = <0x1130>;
+						qcom,effect-id = <0x09>;
+					};
+
+					effect_8 {
+						qcom,wf-auto-res-disable;
+						qcom,wf-brake-pattern = [7f 3f 1f];
+						qcom,wf-pattern-data = <0x2f 0x01 0x00 0x5f 0x01 0x00 0x9f 0x01 0x00 0xdf 0x01 0x00 0xff 0x01 0x00 0x1bf 0x00 0x00>;
+						qcom,wf-pattern-period-us = <0x16fa>;
+						qcom,wf-vmax-mv = <0xfa0>;
+						qcom,effect-id = <0x08>;
+					};
+
+					effect_7 {
+						qcom,wf-auto-res-disable;
+						qcom,wf-brake-pattern = [ff 3f 1f];
+						qcom,wf-pattern-data = <0xdf 0x00 0x00 0x00 0x02 0x00 0xdf 0x00 0x00 0x00 0x02 0x00 0x1ff 0x00 0x00>;
+						qcom,wf-pattern-period-us = <0x16fa>;
+						qcom,wf-vmax-mv = <0xd48>;
+						qcom,effect-id = <0x07>;
+					};
+
+					effect_6 {
+						qcom,wf-auto-res-disable;
+						qcom,wf-brake-pattern = [ff 3f 00];
+						qcom,wf-pattern-data = <0x7f 0x00 0x00 0x17f 0x00 0x00>;
+						qcom,wf-pattern-period-us = <0x16fa>;
+						qcom,wf-vmax-mv = <0x898>;
+						qcom,effect-id = <0x06>;
+					};
+
+					effect_5 {
+						qcom,wf-auto-res-disable;
+						qcom,wf-brake-pattern = [ff 7f 3f];
+						qcom,wf-pattern-data = <0xbf 0x00 0x00 0xff 0x00 0x00 0x1ff 0x00 0x00 0x1bf 0x00 0x00 0x13f 0x00 0x00>;
+						qcom,wf-pattern-period-us = <0x16fa>;
+						qcom,wf-vmax-mv = <0x1194>;
+						qcom,effect-id = <0x05>;
+					};
+
+					effect_4 {
+						qcom,wf-auto-res-disable;
+						qcom,wf-brake-pattern = [ff 3f 1f];
+						qcom,wf-pattern-data = <0x4f 0x00 0x00 0x9f 0x00 0x00 0xff 0x00 0x00 0x1ff 0x00 0x00 0x13f 0x00 0x00>;
+						qcom,wf-pattern-period-us = <0x16fa>;
+						qcom,wf-vmax-mv = <0xed8>;
+						qcom,effect-id = <0x04>;
+					};
+
+					effect_3 {
+						qcom,wf-auto-res-disable;
+						qcom,wf-brake-pattern = [7f 3f 1f];
+						qcom,wf-pattern-data = <0xbf 0x01 0x00 0xff 0x01 0x00 0x1ff 0x01 0x00 0x17f 0x01 0x00 0x9f 0x00 0x00>;
+						qcom,wf-pattern-period-us = <0x189c>;
+						qcom,wf-vmax-mv = <0x1068>;
+						qcom,effect-id = <0x03>;
+					};
+
+					effect_2 {
+						qcom,wf-auto-res-disable;
+						qcom,wf-brake-pattern = [ff 3f 00];
+						qcom,wf-pattern-data = <0x9f 0x00 0x00 0x1bf 0x00 0x00>;
+						qcom,wf-pattern-period-us = <0x16fa>;
+						qcom,wf-vmax-mv = <0xa28>;
+						qcom,effect-id = <0x02>;
+					};
+
+					effect_1 {
+						qcom,wf-auto-res-disable;
+						qcom,wf-brake-pattern = [ff 3f 1f];
+						qcom,wf-pattern-data = <0xdf 0x00 0x00 0x1ff 0x00 0x00 0x00 0x02 0x00 0x00 0x02 0x00 0xdf 0x00 0x00 0x1ff 0x00 0x00>;
+						qcom,wf-pattern-period-us = <0x16fa>;
+						qcom,wf-vmax-mv = <0xe10>;
+						qcom,effect-id = <0x01>;
+					};
+
+					effect_0 {
+						qcom,wf-pattern-preload;
+						qcom,wf-auto-res-disable;
+						qcom,wf-brake-pattern = [ff 3f 1f];
+						qcom,wf-pattern-data = <0x7f 0x00 0x00 0xff 0x00 0x00 0x1ff 0x00 0x00 0x17f 0x00 0x00>;
+						qcom,wf-pattern-period-us = <0x16fa>;
+						qcom,wf-vmax-mv = <0xe10>;
+						qcom,effect-id = <0x00>;
+					};
+
+					qcom,hap-swr-slave-reg {
+						regulator-name = "hap-swr-slave-reg";
+					};
+				};
 
 				qcom,amoled {
 					compatible = "qcom,pmi8998-lab-ibb";
@@ -3660,7 +3859,39 @@
 				drive-strength = <0x02>;
 				function = "gpio";
 				pins = "gpio165";
-				phandle = <0x1b8>;
+				phandle = <0x1bd>;
+			};
+
+			martini-downhall-tri-state-key-active {
+				bias-pull-up;
+				drive-strength = <0x02>;
+				function = "gpio";
+				pins = "gpio51";
+				phandle = <0x1bc>;
+			};
+
+			martini-uphall-tri-state-key-active {
+				bias-pull-up;
+				drive-strength = <0x02>;
+				function = "gpio";
+				pins = "gpio50";
+				phandle = <0x1bb>;
+			};
+
+			martini-ist8801-hall-down-active {
+				bias-pull-up;
+				drive-strength = <0x02>;
+				function = "gpio";
+				pins = "gpio51";
+				phandle = <0x1ba>;
+			};
+
+			martini-ist8801-hall-up-active {
+				bias-pull-up;
+				drive-strength = <0x02>;
+				function = "gpio";
+				pins = "gpio50";
+				phandle = <0x1b9>;
 			};
 
 			sdc2-default-state {
@@ -4091,7 +4322,7 @@
 			};
 
 			mi2s2-active-state {
-				phandle = <0x1b9>;
+				phandle = <0x1be>;
 
 				sck-pins {
 					pins = "gpio120";
@@ -4593,14 +4824,14 @@
 			qcom,ee = <0x01>;
 			qcom,num-ees = <0x04>;
 			iommus = <0x32 0x1826 0x00>;
-			phandle = <0x1ba>;
+			phandle = <0x1bf>;
 		};
 
 		slim-ngd@3ac0000 {
 			compatible = "qcom,slim-ngd-v2.1.0";
 			reg = <0x00 0x3ac0000 0x00 0x2c000>;
 			interrupts = <0x00 0xa3 0x04>;
-			dmas = <0x1ba 0x03 0x1ba 0x04>;
+			dmas = <0x1bf 0x03 0x1bf 0x04>;
 			dma-names = "rx", "tx";
 			iommus = <0x32 0x1826 0x00>;
 			#address-cells = <0x01>;
@@ -4615,15 +4846,15 @@
 				ifd@0,0 {
 					compatible = "slim217,221";
 					reg = <0x00 0x00>;
-					phandle = <0x1bb>;
+					phandle = <0x1c0>;
 				};
 
 				codec@1,0 {
 					compatible = "slim217,221";
 					reg = <0x01 0x00>;
-					slim-ifc-dev = <0x1bb>;
+					slim-ifc-dev = <0x1c0>;
 					#sound-dai-cells = <0x01>;
-					phandle = <0x1bc>;
+					phandle = <0x1c1>;
 				};
 			};
 		};
@@ -4867,6 +5098,13 @@
 				compatible = "qcom,pm8350c-rpmh-regulators";
 				qcom,pmic-id = "c";
 
+				ldo7 {
+					phandle = <0x1b8>;
+					regulator-max-microvolt = <0x2de600>;
+					regulator-min-microvolt = <0x2de600>;
+					regulator-name = "pm8350c_l7";
+				};
+
 				ldo1 {
 					regulator-name = "pm8350c_l1";
 					regulator-min-microvolt = <0x1b7740>;
@@ -4882,6 +5120,7 @@
 				};
 
 				ldo8 {
+					regulator-always-on;
 					regulator-name = "pm8350c_l8";
 					regulator-min-microvolt = <0x1b7740>;
 					regulator-max-microvolt = <0x1b7740>;
@@ -7150,6 +7389,16 @@
 				qcom,iommu-dma-addr-pool = <0x4b000000 0x90000000>;
 				qcom,iommu-faults = "non-fatal";
 			};
+
+			cvp_secure_nonpixel_cb {
+				compatible = "qcom,msm-cvp,context-bank";
+				label = "cvp_sec_nonpixel";
+				iommus = <0x32 0x2124 0x400>;
+				buffer-types = <0x741>;
+				qcom,iommu-dma-addr-pool = <0x1000000 0x25800000>;
+				qcom,iommu-vmid = <0x0b>;
+				qcom,iommu-faults = "non-fatal";
+			};
 		};
 	};
 
@@ -8162,7 +8411,7 @@
 		audio-routing = "TX DMIC1", "Digital Mic1 DMic", "Digital Mic1 DMic", "MIC BIAS1", "TX DMIC3", "Digital Mic3 DMic", "Digital Mic3 DMic", "MIC BIAS3", "IN1_HPHL", "HPHL_OUT", "IN2_HPHR", "HPHR_OUT", "AMIC1", "Analog Mic1", "Analog Mic1", "MIC BIAS1", "AMIC2", "Analog Mic2", "Analog Mic2", "MIC BIAS2", "AMIC3", "Analog Mic3", "Analog Mic3", "MIC BIAS3", "AMIC4", "Analog Mic4", "Analog Mic4", "MIC BIAS3", "AMIC5", "Analog Mic5", "Analog Mic5", "MIC BIAS4", "TX SWR_INPUT", "ADC1_OUTPUT", "TX SWR_INPUT", "ADC2_OUTPUT", "TX SWR_INPUT", "ADC3_OUTPUT", "TX SWR_INPUT", "ADC4_OUTPUT";
 		status = "okay";
 		pinctrl-names = "default";
-		pinctrl-0 = <0x1b9>;
+		pinctrl-0 = <0x1be>;
 		phandle = <0x1b5>;
 
 		mm1-dai-link {
@@ -8275,7 +8524,7 @@
 			};
 
 			codec {
-				sound-dai = <0x1bc 0x00>;
+				sound-dai = <0x1c1 0x00>;
 			};
 
 			platform {
@@ -8291,7 +8540,7 @@
 			};
 
 			codec {
-				sound-dai = <0x1bc 0x01>;
+				sound-dai = <0x1c1 0x01>;
 			};
 
 			platform {
@@ -8349,6 +8598,7 @@
 	};
 
 	__symbols__ {
+		vreg_l7c = "/soc@0/rsc@18200000/regulators-1/ldo7";
 		xo_board = "/clocks/xo-board";
 		sleep_clk = "/clocks/sleep-clk";
 		cpu0 = "/cpus/cpu@0";
