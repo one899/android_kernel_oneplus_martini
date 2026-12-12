@@ -255,6 +255,7 @@ struct fastrpc_session_ctx {
 	int sid;
 	bool used;
 	bool valid;
+	unsigned int refcnt;
 };
 
 struct fastrpc_channel_ctx {
@@ -1260,10 +1261,10 @@ static bool is_session_rejected(struct fastrpc_user *fl, bool unsigned_pd_reques
 	return false;
 }
 
-static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
-					      char __user *argp)
+static int fastrpc_init_create_static_process_k(struct fastrpc_user *fl,
+						const struct fastrpc_init_create_static *init_p)
 {
-	struct fastrpc_init_create_static init;
+	struct fastrpc_init_create_static init = *init_p;
 	struct fastrpc_invoke_args *args;
 	struct fastrpc_phy_page pages[1];
 	char *name;
@@ -1280,11 +1281,6 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 	if (!args)
 		return -ENOMEM;
 
-	if (copy_from_user(&init, argp, sizeof(init))) {
-		err = -EFAULT;
-		goto err;
-	}
-
 	if (init.namelen > INIT_FILE_NAMELEN_MAX) {
 		err = -EINVAL;
 		goto err;
@@ -1296,7 +1292,7 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 		goto err;
 	}
 
-	if (!fl->cctx->remote_heap) {
+	if (init.memlen && !fl->cctx->remote_heap) {
 		err = fastrpc_remote_heap_alloc(fl, fl->sctx->dev, init.memlen,
 						&fl->cctx->remote_heap);
 		if (err)
@@ -1332,8 +1328,8 @@ static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
 	args[1].length = inbuf.namelen;
 	args[1].fd = -1;
 
-	pages[0].addr = fl->cctx->remote_heap->phys;
-	pages[0].size = fl->cctx->remote_heap->size;
+	pages[0].addr = fl->cctx->remote_heap ? fl->cctx->remote_heap->phys : 0;
+	pages[0].size = fl->cctx->remote_heap ? fl->cctx->remote_heap->size : 0;
 
 	args[2].ptr = (u64)(uintptr_t) pages;
 	args[2].length = sizeof(*pages);
@@ -1369,8 +1365,10 @@ err_invoke:
 				fl->cctx->remote_heap->phys, fl->cctx->remote_heap->size, err);
 	}
 err_map:
-	fastrpc_buf_free(fl->cctx->remote_heap);
-	fl->cctx->remote_heap = NULL;
+	if (fl->cctx->remote_heap) {
+		fastrpc_buf_free(fl->cctx->remote_heap);
+		fl->cctx->remote_heap = NULL;
+	}
 err_name:
 	kfree(name);
 err:
@@ -1379,10 +1377,20 @@ err:
 	return err;
 }
 
-static int fastrpc_init_create_process(struct fastrpc_user *fl,
-					char __user *argp)
+static int fastrpc_init_create_static_process(struct fastrpc_user *fl,
+					      char __user *argp)
 {
-	struct fastrpc_init_create init;
+	struct fastrpc_init_create_static init;
+
+	if (copy_from_user(&init, argp, sizeof(init)))
+		return -EFAULT;
+	return fastrpc_init_create_static_process_k(fl, &init);
+}
+
+static int fastrpc_init_create_process_k(struct fastrpc_user *fl,
+					 const struct fastrpc_init_create *init_p)
+{
+	struct fastrpc_init_create init = *init_p;
 	struct fastrpc_invoke_args *args;
 	struct fastrpc_phy_page pages[1];
 	struct fastrpc_map *map = NULL;
@@ -1403,11 +1411,6 @@ static int fastrpc_init_create_process(struct fastrpc_user *fl,
 	args = kcalloc(FASTRPC_CREATE_PROCESS_NARGS, sizeof(*args), GFP_KERNEL);
 	if (!args)
 		return -ENOMEM;
-
-	if (copy_from_user(&init, argp, sizeof(init))) {
-		err = -EFAULT;
-		goto err;
-	}
 
 	if (init.attrs & FASTRPC_MODE_UNSIGNED_MODULE)
 		unsigned_module = true;
@@ -1495,6 +1498,16 @@ err:
 	return err;
 }
 
+static int fastrpc_init_create_process(struct fastrpc_user *fl,
+					char __user *argp)
+{
+	struct fastrpc_init_create init;
+
+	if (copy_from_user(&init, argp, sizeof(init)))
+		return -EFAULT;
+	return fastrpc_init_create_process_k(fl, &init);
+}
+
 static struct fastrpc_session_ctx *fastrpc_session_alloc(
 					struct fastrpc_user *fl)
 {
@@ -1507,10 +1520,21 @@ static struct fastrpc_session_ctx *fastrpc_session_alloc(
 	for (i = 0; i < cctx->sesscount; i++) {
 		if (!cctx->session[i].used && cctx->session[i].valid) {
 			cctx->session[i].used = true;
+			cctx->session[i].refcnt = 1;
 			session = &cctx->session[i];
 			/* any non-zero ID will work, session_idx + 1 is the simplest one */
 			fl->client_id = i + 1;
 			break;
+		}
+	}
+	if (!session) {
+		for (i = 0; i < cctx->sesscount; i++) {
+			if (cctx->session[i].valid) {
+				cctx->session[i].refcnt++;
+				session = &cctx->session[i];
+				fl->client_id = i + 1;
+				break;
+			}
 		}
 	}
 	spin_unlock_irqrestore(&cctx->lock, flags);
@@ -1524,7 +1548,10 @@ static void fastrpc_session_free(struct fastrpc_channel_ctx *cctx,
 	unsigned long flags;
 
 	spin_lock_irqsave(&cctx->lock, flags);
-	session->used = false;
+	if (session->refcnt > 0)
+		session->refcnt--;
+	if (session->refcnt == 0)
+		session->used = false;
 	spin_unlock_irqrestore(&cctx->lock, flags);
 }
 
@@ -2158,6 +2185,580 @@ static const struct file_operations fastrpc_fops = {
 	.compat_ioctl = fastrpc_device_ioctl,
 };
 
+/* =========================================================================
+ * Martini QTI downstream adsprpc-smd / sdsprpc-smd / cdsprpc-smd compat ABI
+ * ========================================================================= */
+#define MARTINI_FASTRPC_MAX_DOMAINS 8
+static struct fastrpc_channel_ctx *martini_fastrpc_cctx[MARTINI_FASTRPC_MAX_DOMAINS];
+
+struct qti_remote_buf {
+	u64 pv;
+	u64 len;
+};
+
+struct qti_fastrpc_ioctl_invoke {
+	u32 handle;
+	u32 sc;
+	u64 pra;
+};
+
+struct qti_fastrpc_ioctl_invoke_fd {
+	struct qti_fastrpc_ioctl_invoke inv;
+	u64 fds;
+};
+
+struct qti_fastrpc_ioctl_invoke_attrs {
+	struct qti_fastrpc_ioctl_invoke inv;
+	u64 fds;
+	u64 attrs;
+};
+
+struct qti_fastrpc_ioctl_invoke_crc {
+	struct qti_fastrpc_ioctl_invoke inv;
+	u64 fds;
+	u64 attrs;
+	u64 crc;
+};
+
+struct qti_fastrpc_ioctl_invoke_perf {
+	struct qti_fastrpc_ioctl_invoke inv;
+	u64 fds;
+	u64 attrs;
+	u64 crc;
+	u64 perf_kernel;
+	u64 perf_dsp;
+};
+
+struct qti_fastrpc_ioctl_init {
+	u32 flags;
+	u64 file;
+	u32 filelen;
+	s32 filefd;
+	u64 mem;
+	u32 memlen;
+	s32 memfd;
+};
+
+struct qti_fastrpc_ioctl_init_attrs {
+	struct qti_fastrpc_ioctl_init init;
+	s32 attrs;
+	u32 siglen;
+};
+
+struct qti_fastrpc_ioctl_control {
+	u32 req;
+	union {
+		struct { u32 enable; u32 latency; } lp;
+		struct { u32 kalloc_support; } kalloc;
+		struct { u32 enable; } wp;
+		struct { u32 timeout; } pm;
+	};
+};
+
+struct qti_fastrpc_ioctl_capability {
+	u32 domain;
+	u32 attribute_ID;
+	u32 capability;
+};
+
+struct qti_fastrpc_mem_map_inner {
+	s32 fd;
+	s32 offset;
+	u32 flags;
+	s32 attrs;
+	u64 vaddrin;
+	u64 length;
+	u64 vaddrout;
+};
+
+struct qti_fastrpc_ioctl_mem_map {
+	s32 version;
+	union {
+		struct qti_fastrpc_mem_map_inner m;
+		s32 reserved[14];
+	};
+};
+
+struct qti_fastrpc_mem_unmap_inner {
+	s32 fd;
+	u64 vaddr;
+	u64 length;
+};
+
+struct qti_fastrpc_ioctl_mem_unmap {
+	s32 version;
+	union {
+		struct qti_fastrpc_mem_unmap_inner um;
+		s32 reserved[10];
+	};
+};
+
+#define QTI_FASTRPC_IOCTL_INVOKE	_IOWR('R', 1, struct qti_fastrpc_ioctl_invoke)
+#define QTI_FASTRPC_IOCTL_MMAP		_IOWR('R', 2, struct fastrpc_req_mmap)
+#define QTI_FASTRPC_IOCTL_MUNMAP	_IOWR('R', 3, struct fastrpc_req_munmap)
+#define QTI_FASTRPC_IOCTL_INVOKE_FD	_IOWR('R', 4, struct qti_fastrpc_ioctl_invoke_fd)
+#define QTI_FASTRPC_IOCTL_SETMODE	_IOWR('R', 5, u32)
+#define QTI_FASTRPC_IOCTL_INIT		_IOWR('R', 6, struct qti_fastrpc_ioctl_init)
+#define QTI_FASTRPC_IOCTL_INVOKE_ATTRS	_IOWR('R', 7, struct qti_fastrpc_ioctl_invoke_attrs)
+#define QTI_FASTRPC_IOCTL_GETINFO	_IOWR('R', 8, u32)
+#define QTI_FASTRPC_IOCTL_INIT_ATTRS	_IOWR('R', 10, struct qti_fastrpc_ioctl_init_attrs)
+#define QTI_FASTRPC_IOCTL_INVOKE_CRC	_IOWR('R', 11, struct qti_fastrpc_ioctl_invoke_crc)
+#define QTI_FASTRPC_IOCTL_CONTROL	_IOWR('R', 12, struct qti_fastrpc_ioctl_control)
+#define QTI_FASTRPC_IOCTL_MMAP_64	_IOWR('R', 14, struct fastrpc_req_mmap)
+#define QTI_FASTRPC_IOCTL_MUNMAP_64	_IOWR('R', 15, struct fastrpc_req_munmap)
+#define QTI_FASTRPC_IOCTL_GET_DSP_INFO	_IOWR('R', 17, struct qti_fastrpc_ioctl_capability)
+#define QTI_FASTRPC_IOCTL_MEM_MAP	_IOWR('R', 19, struct qti_fastrpc_ioctl_mem_map)
+#define QTI_FASTRPC_IOCTL_MEM_UNMAP	_IOWR('R', 20, struct qti_fastrpc_ioctl_mem_unmap)
+#define QTI_FASTRPC_IOCTL_INVOKE_PERF	_IOWR('R', 21, struct qti_fastrpc_ioctl_invoke_perf)
+
+#define QTI_INIT_ATTACH			0
+#define QTI_INIT_CREATE			1
+#define QTI_INIT_CREATE_STATIC		2
+#define QTI_INIT_ATTACH_SENSORS		3
+
+static int qti_fastrpc_do_invoke(struct fastrpc_user *fl,
+				 const struct qti_fastrpc_ioctl_invoke *inv,
+				 u64 fds_ptr, u64 attrs_ptr)
+{
+	struct fastrpc_invoke_args *args = NULL;
+	struct qti_remote_buf *rbufs = NULL;
+	s32 *fds = NULL;
+	u32 *attrs = NULL;
+	u32 nscalars = REMOTE_SCALARS_LENGTH(inv->sc);
+	u32 i;
+	int err = 0;
+
+	if (nscalars > 0) {
+		args = kcalloc(nscalars, sizeof(*args), GFP_KERNEL);
+		rbufs = kcalloc(nscalars, sizeof(*rbufs), GFP_KERNEL);
+		if (!args || !rbufs) {
+			err = -ENOMEM;
+			goto out;
+		}
+		if (copy_from_user(rbufs, u64_to_user_ptr(inv->pra),
+				   nscalars * sizeof(*rbufs))) {
+			err = -EFAULT;
+			goto out;
+		}
+		if (fds_ptr) {
+			fds = kcalloc(nscalars, sizeof(*fds), GFP_KERNEL);
+			if (!fds) {
+				err = -ENOMEM;
+				goto out;
+			}
+			if (copy_from_user(fds, u64_to_user_ptr(fds_ptr),
+					   nscalars * sizeof(*fds))) {
+				err = -EFAULT;
+				goto out;
+			}
+		}
+		if (attrs_ptr) {
+			attrs = kcalloc(nscalars, sizeof(*attrs), GFP_KERNEL);
+			if (!attrs) {
+				err = -ENOMEM;
+				goto out;
+			}
+			if (copy_from_user(attrs, u64_to_user_ptr(attrs_ptr),
+					   nscalars * sizeof(*attrs))) {
+				err = -EFAULT;
+				goto out;
+			}
+		}
+		for (i = 0; i < nscalars; i++) {
+			args[i].ptr = rbufs[i].pv;
+			args[i].length = rbufs[i].len;
+			args[i].fd = fds ? fds[i] : -1;
+			args[i].attr = attrs ? attrs[i] : 0;
+		}
+	}
+
+	err = fastrpc_internal_invoke(fl, false, inv->handle, inv->sc, args);
+
+out:
+	kfree(attrs);
+	kfree(fds);
+	kfree(rbufs);
+	kfree(args);
+	return err;
+}
+
+static int qti_fastrpc_do_init(struct fastrpc_user *fl,
+			       const struct qti_fastrpc_ioctl_init *init,
+			       s32 attrs, u32 siglen)
+{
+	switch (init->flags) {
+	case QTI_INIT_ATTACH:
+		return fastrpc_init_attach(fl, ROOT_PD);
+	case QTI_INIT_ATTACH_SENSORS:
+		return fastrpc_init_attach(fl, SENSORS_PD);
+	case QTI_INIT_CREATE_STATIC: {
+		struct fastrpc_init_create_static s = {
+			.namelen = init->filelen,
+			.memlen = init->memlen,
+			.name = init->file,
+		};
+		return fastrpc_init_create_static_process_k(fl, &s);
+	}
+	case QTI_INIT_CREATE: {
+		struct fastrpc_init_create c = {
+			.filelen = init->filelen,
+			.filefd = init->filefd,
+			.attrs = (u32)attrs,
+			.siglen = siglen,
+			.file = init->file,
+		};
+		return fastrpc_init_create_process_k(fl, &c);
+	}
+	default:
+		return -EINVAL;
+	}
+}
+
+static long adsprpc_compat_ioctl(struct file *file, unsigned int cmd,
+				 unsigned long arg)
+{
+	struct fastrpc_user *fl = (struct fastrpc_user *)file->private_data;
+	char __user *argp = (char __user *)arg;
+	int err = 0;
+
+	switch (cmd) {
+	case QTI_FASTRPC_IOCTL_INVOKE: {
+		struct qti_fastrpc_ioctl_invoke inv;
+		if (copy_from_user(&inv, argp, sizeof(inv)))
+			return -EFAULT;
+		return qti_fastrpc_do_invoke(fl, &inv, 0, 0);
+	}
+	case QTI_FASTRPC_IOCTL_INVOKE_FD: {
+		struct qti_fastrpc_ioctl_invoke_fd inv;
+		if (copy_from_user(&inv, argp, sizeof(inv)))
+			return -EFAULT;
+		return qti_fastrpc_do_invoke(fl, &inv.inv, inv.fds, 0);
+	}
+	case QTI_FASTRPC_IOCTL_INVOKE_ATTRS: {
+		struct qti_fastrpc_ioctl_invoke_attrs inv;
+		if (copy_from_user(&inv, argp, sizeof(inv)))
+			return -EFAULT;
+		return qti_fastrpc_do_invoke(fl, &inv.inv, inv.fds, inv.attrs);
+	}
+	case QTI_FASTRPC_IOCTL_INVOKE_CRC: {
+		struct qti_fastrpc_ioctl_invoke_crc inv;
+		if (copy_from_user(&inv, argp, sizeof(inv)))
+			return -EFAULT;
+		return qti_fastrpc_do_invoke(fl, &inv.inv, inv.fds, inv.attrs);
+	}
+	case QTI_FASTRPC_IOCTL_INVOKE_PERF: {
+		struct qti_fastrpc_ioctl_invoke_perf inv;
+		if (copy_from_user(&inv, argp, sizeof(inv)))
+			return -EFAULT;
+		return qti_fastrpc_do_invoke(fl, &inv.inv, inv.fds, inv.attrs);
+	}
+	case QTI_FASTRPC_IOCTL_INIT: {
+		struct qti_fastrpc_ioctl_init init;
+		if (copy_from_user(&init, argp, sizeof(init)))
+			return -EFAULT;
+		return qti_fastrpc_do_init(fl, &init, 0, 0);
+	}
+	case QTI_FASTRPC_IOCTL_INIT_ATTRS: {
+		struct qti_fastrpc_ioctl_init_attrs ia;
+		if (copy_from_user(&ia, argp, sizeof(ia)))
+			return -EFAULT;
+		return qti_fastrpc_do_init(fl, &ia.init, ia.attrs, ia.siglen);
+	}
+	case QTI_FASTRPC_IOCTL_GETINFO: {
+		u32 req_cid = 0, smmu = 1;
+		if (copy_from_user(&req_cid, argp, sizeof(req_cid)))
+			return -EFAULT;
+		if (req_cid < MARTINI_FASTRPC_MAX_DOMAINS && martini_fastrpc_cctx[req_cid] &&
+		    fl->cctx != martini_fastrpc_cctx[req_cid]) {
+			struct fastrpc_channel_ctx *old_cctx = fl->cctx;
+			struct fastrpc_channel_ctx *new_cctx = martini_fastrpc_cctx[req_cid];
+			struct fastrpc_session_ctx *new_sctx;
+			unsigned long flags;
+
+			fastrpc_channel_ctx_get(new_cctx);
+			fl->cctx = new_cctx;
+			new_sctx = fastrpc_session_alloc(fl);
+			if (!new_sctx) {
+				fl->cctx = old_cctx;
+				fastrpc_channel_ctx_put(new_cctx);
+				return -EBUSY;
+			}
+			spin_lock_irqsave(&old_cctx->lock, flags);
+			list_del_init(&fl->user);
+			spin_unlock_irqrestore(&old_cctx->lock, flags);
+			fastrpc_session_free(old_cctx, fl->sctx);
+			fastrpc_channel_ctx_put(old_cctx);
+			fl->sctx = new_sctx;
+			spin_lock_irqsave(&new_cctx->lock, flags);
+			list_add_tail(&fl->user, &new_cctx->users);
+			spin_unlock_irqrestore(&new_cctx->lock, flags);
+		}
+		if (copy_to_user(argp, &smmu, sizeof(smmu)))
+			return -EFAULT;
+		return 0;
+	}
+	case QTI_FASTRPC_IOCTL_SETMODE:
+		return 0;
+	case QTI_FASTRPC_IOCTL_CONTROL: {
+		struct qti_fastrpc_ioctl_control ctrl;
+		if (copy_from_user(&ctrl, argp, sizeof(ctrl)))
+			return -EFAULT;
+		if (ctrl.req == 3) { /* FASTRPC_CONTROL_KALLOC */
+			ctrl.kalloc.kalloc_support = 1;
+			if (copy_to_user(argp, &ctrl, sizeof(ctrl)))
+				return -EFAULT;
+		}
+		return 0;
+	}
+	case QTI_FASTRPC_IOCTL_GET_DSP_INFO: {
+		struct qti_fastrpc_ioctl_capability qcap;
+		struct fastrpc_ioctl_capability cap = { 0 };
+		if (copy_from_user(&qcap, argp, sizeof(qcap)))
+			return -EFAULT;
+		cap.attribute_id = qcap.attribute_ID;
+		if (cap.attribute_id >= FASTRPC_MAX_DSP_ATTRIBUTES) {
+			qcap.capability = 0;
+			if (copy_to_user(argp, &qcap, sizeof(qcap)))
+				return -EFAULT;
+			return 0;
+		}
+		err = fastrpc_get_info_from_kernel(&cap, fl);
+		if (err)
+			return err;
+		qcap.capability = cap.capability;
+		if (copy_to_user(argp, &qcap, sizeof(qcap)))
+			return -EFAULT;
+		return 0;
+	}
+	case QTI_FASTRPC_IOCTL_MMAP:
+	case QTI_FASTRPC_IOCTL_MMAP_64:
+		return fastrpc_req_mmap(fl, argp);
+	case QTI_FASTRPC_IOCTL_MUNMAP:
+	case QTI_FASTRPC_IOCTL_MUNMAP_64:
+		return fastrpc_req_munmap(fl, argp);
+	case QTI_FASTRPC_IOCTL_MEM_MAP: {
+		struct qti_fastrpc_ioctl_mem_map qm;
+		struct fastrpc_invoke_args args[4] = { [0 ... 3] = { 0 } };
+		struct fastrpc_mem_map_req_msg req_msg = { 0 };
+		struct fastrpc_mmap_rsp_msg rsp_msg = { 0 };
+		struct fastrpc_phy_page pages = { 0 };
+		struct fastrpc_map *map = NULL;
+		u32 sc;
+
+		if (copy_from_user(&qm, argp, sizeof(qm)))
+			return -EFAULT;
+		err = fastrpc_map_create(fl, qm.m.fd, qm.m.length, 0, &map);
+		if (err)
+			return err;
+		req_msg.client_id = fl->client_id;
+		req_msg.fd = qm.m.fd;
+		req_msg.offset = qm.m.offset;
+		req_msg.vaddrin = qm.m.vaddrin;
+		map->va = (void *)(uintptr_t)qm.m.vaddrin;
+		req_msg.flags = qm.m.flags;
+		req_msg.num = sizeof(pages);
+		req_msg.data_len = 0;
+
+		args[0].ptr = (u64)(uintptr_t)&req_msg;
+		args[0].length = sizeof(req_msg);
+		args[0].fd = -1;
+
+		pages.addr = map->phys;
+		pages.size = map->len;
+		args[1].ptr = (u64)(uintptr_t)&pages;
+		args[1].length = sizeof(pages);
+		args[1].fd = -1;
+
+		args[2].ptr = (u64)(uintptr_t)&pages;
+		args[2].length = 0;
+		args[2].fd = -1;
+
+		args[3].ptr = (u64)(uintptr_t)&rsp_msg;
+		args[3].length = sizeof(rsp_msg);
+		args[3].fd = -1;
+
+		sc = FASTRPC_SCALARS(FASTRPC_RMID_INIT_MEM_MAP, 3, 1);
+		err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE, sc, args);
+		if (err) {
+			fastrpc_map_put(map);
+			return err;
+		}
+		map->raddr = rsp_msg.vaddr;
+		qm.m.vaddrout = rsp_msg.vaddr;
+		if (copy_to_user(argp, &qm, sizeof(qm))) {
+			struct fastrpc_mem_unmap um = {
+				.fd = qm.m.fd,
+				.vaddr = rsp_msg.vaddr,
+				.length = qm.m.length,
+			};
+			fastrpc_req_mem_unmap_impl(fl, &um);
+			return -EFAULT;
+		}
+		return 0;
+	}
+	case QTI_FASTRPC_IOCTL_MEM_UNMAP: {
+		struct qti_fastrpc_ioctl_mem_unmap qum;
+		struct fastrpc_mem_unmap um = { 0 };
+		if (copy_from_user(&qum, argp, sizeof(qum)))
+			return -EFAULT;
+		um.fd = qum.um.fd;
+		um.vaddr = qum.um.vaddr;
+		um.length = qum.um.length;
+		return fastrpc_req_mem_unmap_impl(fl, &um);
+	}
+	default:
+		pr_info_ratelimited("adsprpc_compat: unhandled ioctl cmd=%#x (nr=%u size=%u) domain=%d comm=%s\n",
+				    cmd, _IOC_NR(cmd), _IOC_SIZE(cmd),
+				    fl->cctx->domain_id, current->comm);
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations adsprpc_compat_fops = {
+	.open = fastrpc_device_open,
+	.release = fastrpc_device_release,
+	.unlocked_ioctl = adsprpc_compat_ioctl,
+	.compat_ioctl = adsprpc_compat_ioctl,
+};
+
+static void fastrpc_register_legacy_dev(struct device *dev,
+					struct fastrpc_channel_ctx *cctx,
+					const char *name, bool is_secured)
+{
+	struct fastrpc_device *fdev;
+	int err;
+
+	fdev = devm_kzalloc(dev, sizeof(*fdev), GFP_KERNEL);
+	if (!fdev)
+		return;
+	fdev->secure = is_secured;
+	fdev->cctx = cctx;
+	fdev->miscdev.minor = MISC_DYNAMIC_MINOR;
+	fdev->miscdev.fops = &adsprpc_compat_fops;
+	fdev->miscdev.name = name;
+	fdev->miscdev.mode = 0666;
+	err = misc_register(&fdev->miscdev);
+	if (err)
+		dev_warn(dev, "legacy %s register failed: %d\n", name, err);
+	else
+		dev_info(dev, "registered legacy /dev/%s (domain=%d)\n",
+			 name, cctx->domain_id);
+}
+
+/* =========================================================================
+ * Martini /sys/bus/msm_subsys + /sys/kernel/boot_slpi compat for sscrpcd
+ * ========================================================================= */
+struct martini_subsys_dev {
+	struct device dev;
+	const char *subsys_name;
+};
+
+static const struct bus_type martini_msm_subsys_bus = {
+	.name = "msm_subsys",
+};
+
+static ssize_t martini_subsys_name_show(struct device *dev,
+					struct device_attribute *attr, char *buf)
+{
+	struct martini_subsys_dev *sdev = container_of(dev, struct martini_subsys_dev, dev);
+	return sysfs_emit(buf, "%s\n", sdev->subsys_name);
+}
+
+static ssize_t martini_subsys_state_show(struct device *dev,
+					 struct device_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "ONLINE\n");
+}
+
+static DEVICE_ATTR(name, 0444, martini_subsys_name_show, NULL);
+static DEVICE_ATTR(state, 0444, martini_subsys_state_show, NULL);
+
+static struct attribute *martini_subsys_attrs[] = {
+	&dev_attr_name.attr,
+	&dev_attr_state.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(martini_subsys);
+
+static void martini_subsys_release(struct device *dev)
+{
+	kfree(container_of(dev, struct martini_subsys_dev, dev));
+}
+
+static ssize_t martini_boot_slpi_show(struct kobject *kobj,
+				      struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "1\n");
+}
+
+static ssize_t martini_boot_slpi_store(struct kobject *kobj,
+				       struct kobj_attribute *attr,
+				       const char *buf, size_t count)
+{
+	return count;
+}
+
+static struct kobj_attribute martini_boot_slpi_attr =
+	__ATTR(boot, 0664, martini_boot_slpi_show, martini_boot_slpi_store);
+
+static const struct file_operations martini_subsys_misc_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+};
+
+static struct miscdevice martini_subsys_miscdevs[] = {
+	{ .minor = MISC_DYNAMIC_MINOR, .name = "subsys_adsp",  .fops = &martini_subsys_misc_fops, .mode = 0644 },
+	{ .minor = MISC_DYNAMIC_MINOR, .name = "subsys_modem", .fops = &martini_subsys_misc_fops, .mode = 0644 },
+	{ .minor = MISC_DYNAMIC_MINOR, .name = "subsys_slpi",  .fops = &martini_subsys_misc_fops, .mode = 0644 },
+	{ .minor = MISC_DYNAMIC_MINOR, .name = "subsys_cdsp",  .fops = &martini_subsys_misc_fops, .mode = 0644 },
+};
+
+static int __init martini_msm_subsys_init(void)
+{
+	static const char *const subsys_names[] = { "adsp", "modem", "slpi", "cdsp" };
+	struct kobject *boot_slpi_kobj;
+	int i, ret;
+
+	ret = bus_register(&martini_msm_subsys_bus);
+	if (ret)
+		return ret;
+
+	for (i = 0; i < ARRAY_SIZE(subsys_names); i++) {
+		struct martini_subsys_dev *sdev = kzalloc(sizeof(*sdev), GFP_KERNEL);
+		if (!sdev)
+			continue;
+		sdev->subsys_name = subsys_names[i];
+		sdev->dev.bus = &martini_msm_subsys_bus;
+		sdev->dev.groups = martini_subsys_groups;
+		sdev->dev.release = martini_subsys_release;
+		dev_set_name(&sdev->dev, "subsys%d", i);
+		if (device_register(&sdev->dev))
+			put_device(&sdev->dev);
+	}
+
+	for (i = 0; i < ARRAY_SIZE(martini_subsys_miscdevs); i++) {
+		if (misc_register(&martini_subsys_miscdevs[i]))
+			pr_warn("martini_msm_subsys: failed to register /dev/%s\n",
+				martini_subsys_miscdevs[i].name);
+	}
+
+	boot_slpi_kobj = kobject_create_and_add("boot_slpi", kernel_kobj);
+	if (boot_slpi_kobj && sysfs_create_file(boot_slpi_kobj, &martini_boot_slpi_attr.attr))
+		pr_warn("martini_msm_subsys: failed to create boot_slpi/boot\n");
+
+	pr_info("martini_msm_subsys: registered /sys/bus/msm_subsys + /dev/subsys_{adsp,modem,slpi,cdsp}\n");
+	return 0;
+}
+late_initcall(martini_msm_subsys_init);
+/* END_MARTINI_ADSPRPC_COMPAT */
+
+
+
+
+
+
+
+
 static int fastrpc_cb_probe(struct platform_device *pdev)
 {
 	struct fastrpc_channel_ctx *cctx;
@@ -2265,6 +2866,20 @@ static int fastrpc_device_register(struct device *dev, struct fastrpc_channel_ct
 			cctx->secure_fdevice = fdev;
 		else
 			cctx->fdevice = fdev;
+
+		if (!is_secured) {
+			if (cctx->domain_id >= 0 && cctx->domain_id < MARTINI_FASTRPC_MAX_DOMAINS)
+				martini_fastrpc_cctx[cctx->domain_id] = cctx;
+			if (!strcmp(domain, "adsp")) {
+				fastrpc_register_legacy_dev(dev, cctx, "adsprpc-smd", false);
+				fastrpc_register_legacy_dev(dev, cctx, "adsprpc-smd-secure", true);
+			} else if (!strcmp(domain, "sdsp")) {
+				fastrpc_register_legacy_dev(dev, cctx, "sdsprpc-smd", false);
+				fastrpc_register_legacy_dev(dev, cctx, "sdsprpc-smd-secure", true);
+			} else if (!strcmp(domain, "cdsp")) {
+				fastrpc_register_legacy_dev(dev, cctx, "cdsprpc-smd", false);
+			}
+		}
 	}
 
 	return err;
