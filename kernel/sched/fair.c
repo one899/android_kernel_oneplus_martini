@@ -5410,14 +5410,40 @@ void __setparam_fair(struct task_struct *p, const struct sched_attr *attr)
 	}
 }
 
+/* ColorOS / OnePlus 15 (sm8850) UX task classifier for 6.18 EEVDF + EAS */
+static inline bool martini_oplus_is_ux_task(struct task_struct *p)
+{
+	const char *c;
+
+	if (!p)
+		return false;
+	c = p->comm;
+	if (!strncmp(c, "surfaceflinger", 14) ||
+	    !strncmp(c, "RenderThread", 12) ||
+	    !strncmp(c, "RenderEngine", 12) ||
+	    !strncmp(c, "hwuiTask", 8) ||
+	    !strncmp(c, "composer-servic", 15) ||
+	    !strncmp(c, "InputDispatcher", 15) ||
+	    !strncmp(c, "InputReader", 11) ||
+	    !strncmp(c, "android.ui", 10) ||
+	    !strncmp(c, "android.anim", 12) ||
+	    !strncmp(c, "audioserver", 11) ||
+	    !strncmp(c, "cameraserver", 12))
+		return true;
+	return false;
+}
+
 static void
 place_entity(struct cfs_rq *cfs_rq, struct sched_entity *se, int flags)
 {
 	u64 vslice, vruntime = avg_vruntime(cfs_rq);
 	s64 lag = 0;
 
-	if (!se->custom_slice)
+	if (!se->custom_slice) {
 		se->slice = sysctl_sched_base_slice;
+		if (entity_is_task(se) && martini_oplus_is_ux_task(task_of(se)))
+			se->slice = max_t(u64, se->slice >> 1, 750000ULL);
+	}
 	vslice = calc_delta_fair(se->slice, se);
 
 	/*
@@ -8671,6 +8697,8 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu, int sy
 	struct cpumask *cpus = this_cpu_cpumask_var_ptr(select_rq_mask);
 	unsigned long prev_delta = ULONG_MAX, best_delta = ULONG_MAX;
 	unsigned long p_util_min = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MIN) : 0;
+	if (martini_oplus_is_ux_task(p) && p_util_min < 384)
+		p_util_min = 384;
 	unsigned long p_util_max = uclamp_is_used() ? uclamp_eff_value(p, UCLAMP_MAX) : 1024;
 	struct root_domain *rd = this_rq()->rd;
 	int cpu, best_energy_cpu, target = -1;
