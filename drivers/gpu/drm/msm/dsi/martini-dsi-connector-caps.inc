@@ -69,9 +69,26 @@ static int martini_dsi_add_connector_caps(struct msm_dsi *dsi,
 		len = scnprintf(caps, sizeof(caps),
 				"mode_name=%s\nbit_clk_rate=1100000000\n"
 				"topology=sde_dualpipe_dscmerge\n"
-				"mdp_transfer_time_us=12000\nallowed_mode_switch=0\n",
+				"mdp_transfer_time_us=12000\nallowed_mode_switch=1\n",
 				mode.name);
 		ret = martini_dsi_add_blob(connector, "mode_properties", caps, len);
+		if (ret)
+			return ret;
+	}
+
+	/* Stock AMS662ZS01 DVT HDR10/HLG properties (struct drm_panel_hdr_properties) */
+	{
+		static const u32 ams662_hdr_props[11] = {
+			1, /* hdr_enabled */
+			/* [WX, WY, RX, RY, GX, GY, BX, BY] from stock-runtime-r38.dts */
+			0x3d13, 0x4042, 0x84d0, 0x3e80, 0x33c2, 0x86c4, 0x1d4c, 0xbb8,
+			0x5265c0, /* peak_brightness (5400000 = 540 nits * 10000) */
+			0xfa0,    /* blackness_level (4000 = 0.4 nits * 10000) */
+		};
+
+		ret = martini_dsi_add_blob(connector, "hdr_properties",
+					   (const char *)ams662_hdr_props,
+					   sizeof(ams662_hdr_props));
 		if (ret)
 			return ret;
 	}

@@ -3029,3 +3029,30 @@ void dpu_encoder_phys_init(struct dpu_encoder_phys *phys_enc,
 
 	init_waitqueue_head(&phys_enc->pending_kickoff_wq);
 }
+
+void dpu_encoder_martini_update_te_for_crtc(struct drm_crtc *crtc,
+					    const struct drm_display_mode *mode);
+void dpu_encoder_martini_update_te_for_crtc(struct drm_crtc *crtc,
+					    const struct drm_display_mode *mode)
+{
+	struct drm_encoder *drm_enc;
+
+	if (!crtc || !mode)
+		return;
+	drm_for_each_encoder(drm_enc, crtc->dev) {
+		struct dpu_encoder_virt *dpu_enc;
+		int i;
+
+		if (drm_enc->encoder_type != DRM_MODE_ENCODER_DSI)
+			continue;
+		dpu_enc = to_dpu_encoder_virt(drm_enc);
+		if (dpu_enc->crtc != crtc)
+			continue;
+		for (i = 0; i < dpu_enc->num_phys_encs; i++) {
+			struct dpu_encoder_phys *phys = dpu_enc->phys_encs[i];
+
+			if (phys && phys->intf_mode == INTF_MODE_CMD)
+				dpu_encoder_phys_cmd_martini_update_te(phys, mode);
+		}
+	}
+}

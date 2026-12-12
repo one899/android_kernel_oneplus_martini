@@ -282,6 +282,8 @@ struct dpu_encoder_wait_info {
 struct dpu_encoder_phys *dpu_encoder_phys_vid_init(struct drm_device *dev,
 		struct dpu_enc_phys_init_params *p);
 
+void dpu_encoder_phys_cmd_martini_update_te(struct dpu_encoder_phys *phys_enc,
+					    const struct drm_display_mode *mode);
 struct dpu_encoder_phys *dpu_encoder_phys_cmd_init(struct drm_device *dev,
 		struct dpu_enc_phys_init_params *p);
 

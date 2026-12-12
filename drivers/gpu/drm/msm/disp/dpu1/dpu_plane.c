@@ -520,17 +520,24 @@ static void _dpu_plane_setup_pixel_ext(struct dpu_hw_scaler3_cfg *scale_cfg,
 }
 
 static const struct dpu_csc_cfg *_dpu_plane_get_csc(struct dpu_sw_pipe *pipe,
-						    const struct msm_format *fmt)
+						    const struct msm_format *fmt,
+						    const struct drm_plane_state *state)
 {
 	const struct dpu_csc_cfg *csc_ptr;
 
 	if (!MSM_FORMAT_IS_YUV(fmt))
 		return NULL;
 
-	if (BIT(DPU_SSPP_CSC_10BIT) & pipe->sspp->cap->features)
-		csc_ptr = &dpu_csc10_YUV2RGB_601L;
-	else
+	if (BIT(DPU_SSPP_CSC_10BIT) & pipe->sspp->cap->features) {
+		if (state && state->color_encoding == DRM_COLOR_YCBCR_BT2020)
+			csc_ptr = &dpu_csc10_YUV2RGB_2020L;
+		else if (state && state->color_encoding == DRM_COLOR_YCBCR_BT709)
+			csc_ptr = &dpu_csc10_YUV2RGB_709L;
+		else
+			csc_ptr = &dpu_csc10_YUV2RGB_601L;
+	} else {
 		csc_ptr = &dpu_csc_YUV2RGB_601L;
+	}
 
 	return csc_ptr;
 }
@@ -1304,7 +1311,7 @@ static void dpu_plane_flush_csc(struct dpu_plane *pdpu, struct dpu_sw_pipe *pipe
 	if (!pipe->sspp || !pipe->sspp->ops.setup_csc)
 		return;
 
-	csc_ptr = _dpu_plane_get_csc(pipe, format);
+	csc_ptr = _dpu_plane_get_csc(pipe, format, pdpu->base.state);
 	if (!csc_ptr)
 		return;
 

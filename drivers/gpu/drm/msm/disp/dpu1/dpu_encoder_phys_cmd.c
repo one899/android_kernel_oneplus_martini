@@ -801,3 +801,13 @@ struct dpu_encoder_phys *dpu_encoder_phys_cmd_init(struct drm_device *dev,
 
 	return phys_enc;
 }
+
+void dpu_encoder_phys_cmd_martini_update_te(struct dpu_encoder_phys *phys_enc,
+					    const struct drm_display_mode *mode)
+{
+	if (!phys_enc || !mode)
+		return;
+	phys_enc->cached_mode = *mode;
+	if (phys_enc->enable_state == DPU_ENC_ENABLED)
+		dpu_encoder_phys_cmd_tearcheck_config(phys_enc);
+}

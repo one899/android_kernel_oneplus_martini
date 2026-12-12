@@ -135,6 +135,11 @@ struct ams662zs01 {
 	struct drm_panel panel;
 	struct mipi_dsi_device *dsi;
 	struct drm_dsc_config dsc;
+	bool supports_120hz;
+	bool refresh_120hz;
+	bool in_aod;
+	bool fod_hbm_active;
+	u32 aod_light_mode;
 	struct gpio_desc *reset_gpio;
 	struct gpio_desc *vout_gpio;
 	struct regulator_bulk_data *supplies;
@@ -288,7 +293,10 @@ static int ams662zs01_prepare(struct drm_panel *panel)
 	ams662zs01_dcs_long_write(&dsi_ctx, 0xf2, 0x00);
 	ams662zs01_lock(&dsi_ctx);
 
-	ams662zs01_set_freq(&dsi_ctx, AMS662ZS01_FREQ_60HZ);
+	ams662zs01_set_freq(&dsi_ctx, ctx->refresh_120hz ?
+			     AMS662ZS01_FREQ_120HZ : AMS662ZS01_FREQ_60HZ);
+	dev_info(&ctx->dsi->dev, "AMS662ZS01 refresh: %u Hz, ret=%d\n",
+		 ctx->refresh_120hz ? 120 : 60, dsi_ctx.accum_err);
 
 	/* Brightness control on, dimming off. */
 	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, MIPI_DCS_WRITE_CONTROL_DISPLAY, 0x20);
@@ -408,12 +416,6 @@ static int ams662zs01_unprepare(struct drm_panel *panel)
  * timing0 of the vendor panel node: 60 Hz, hfp 64 / hpw 8 / hbp 48,
  * vfp 8 / vpw 4 / vbp 12.
  *
- * The 120 Hz timing1 (hfp 8 / hpw 24 / hbp 8, vfp 2 / vpw 2 / vbp 8) is
- * deliberately not advertised. Switching rate on this DDIC needs its
- * AMS662ZS01_DCS_FREQ_SELECT payload changed to AMS662ZS01_FREQ_120HZ in the
- * same breath as the CRTC timing, and drm_panel_funcs has no mode_set hook to
- * hang that off, so a second mode would give DPU 120 Hz timings while the panel
- * stayed at 60.
  */
 static const struct drm_display_mode ams662zs01_mode = {
 	.clock = (1080 + 64 + 8 + 48) * (2400 + 8 + 4 + 12) * 60 / 1000,
@@ -427,13 +429,37 @@ static const struct drm_display_mode ams662zs01_mode = {
 	.vtotal = 2400 + 8 + 4 + 12,
 	.width_mm = 70,
 	.height_mm = 153,
+	.type = DRM_MODE_TYPE_DRIVER,
+};
+
+/* Stock DVT timing1 (120 Hz preferred so DPU boots with 120 Hz TE vsync_count). */
+static const struct drm_display_mode ams662zs01_mode_120hz = {
+	.clock = 324173,
+	.hdisplay = 1080,
+	.hsync_start = 1080 + 8,
+	.hsync_end = 1080 + 8 + 24,
+	.htotal = 1080 + 8 + 24 + 8,
+	.vdisplay = 2400,
+	.vsync_start = 2400 + 2,
+	.vsync_end = 2400 + 2 + 2,
+	.vtotal = 2400 + 2 + 2 + 8,
+	.width_mm = 70,
+	.height_mm = 153,
 	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
 };
 
 static int ams662zs01_get_modes(struct drm_panel *panel,
 				struct drm_connector *connector)
 {
-	return drm_connector_helper_get_modes_fixed(connector, &ams662zs01_mode);
+	struct ams662zs01 *ctx = to_ams662zs01(panel);
+	int count;
+
+	count = 0;
+	if (ctx->supports_120hz)
+		count += drm_connector_helper_get_modes_fixed(connector,
+							      &ams662zs01_mode_120hz);
+	count += drm_connector_helper_get_modes_fixed(connector, &ams662zs01_mode);
+	return count;
 }
 
 static const struct drm_panel_funcs ams662zs01_panel_funcs = {
@@ -443,6 +469,8 @@ static const struct drm_panel_funcs ams662zs01_panel_funcs = {
 	.unprepare = ams662zs01_unprepare,
 	.get_modes = ams662zs01_get_modes,
 };
+
+static int ams662zs01_apply_aod_locked(struct mipi_dsi_device *dsi, struct ams662zs01 *ctx);
 
 static int ams662zs01_bl_update_status(struct backlight_device *bl)
 {
@@ -464,6 +492,13 @@ static int ams662zs01_bl_update_status(struct backlight_device *bl)
 			goto out;
 		}
 		ctx->need_display_on = false;
+	}
+	if (ctx->in_aod && !ctx->fod_hbm_active) {
+		ret = ams662zs01_apply_aod_locked(dsi, ctx);
+		dev_info_ratelimited(&dsi->dev,
+			"AMS662ZS01 AOD active (light_mode=%u), skip normal bl=%u ret=%d\n",
+			ctx->aod_light_mode, brightness, ret);
+		goto out;
 	}
 	if (ctx->stock_hbm) {
 		bool high = brightness > AMS662ZS01_NORMAL_MAX_BRIGHTNESS;
@@ -546,6 +581,11 @@ static int ams662zs01_probe(struct mipi_dsi_device *dsi)
 				     "Failed to get vout-gpios\n");
 
 	ctx->dsi = dsi;
+	ctx->supports_120hz = of_device_is_compatible(dev->of_node,
+						 "samsung,ams662zs01-dvt") &&
+		!of_property_read_bool(dev->of_node,
+				       "oneplus,diagnostic-force-60hz");
+	ctx->refresh_120hz = ctx->supports_120hz;
 	mipi_dsi_set_drvdata(dsi, ctx);
 	ctx->stock_hbm = of_machine_is_compatible("oneplus,martini");
 	mutex_init(&ctx->bl_lock);
@@ -624,11 +664,439 @@ MODULE_DESCRIPTION("DRM driver for the Samsung AMS662ZS01 DSC command-mode panel
 MODULE_LICENSE("GPL");
 
 
+
+/* Martini DDIC runtime hooks: live 60/120Hz switch, Samsung seed gamut, and FOD HBM */
+struct ams662zs01_dcs_cmd {
+	u8 len;
+	u8 wait_ms;
+	u8 data[24];
+};
+
+static int ams662zs01_send_dcs_table(struct mipi_dsi_device *dsi,
+				     const struct ams662zs01_dcs_cmd *table,
+				     unsigned int count)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < count; i++) {
+		u8 pkt_type = MIPI_DSI_DCS_LONG_WRITE;
+		struct mipi_dsi_msg msg;
+
+		if (table[i].len == 1)
+			pkt_type = MIPI_DSI_DCS_SHORT_WRITE;
+		else if (table[i].len == 2)
+			pkt_type = MIPI_DSI_DCS_SHORT_WRITE_PARAM;
+
+		msg = (struct mipi_dsi_msg) {
+			.channel = dsi->channel,
+			.type = pkt_type,
+			.flags = MIPI_DSI_MSG_USE_LPM,
+			.tx_buf = table[i].data,
+			.tx_len = table[i].len,
+		};
+
+		ret = msm_dsi_martini_transfer_lp_group(dsi->host, &msg, 1);
+		if (ret) {
+			if (ret != -EOPNOTSUPP) {
+				const u8 lock[] = { 0xf0, 0xa5, 0xa5 };
+				struct mipi_dsi_msg lmsg = {
+					.channel = dsi->channel,
+					.type = MIPI_DSI_DCS_LONG_WRITE,
+					.flags = MIPI_DSI_MSG_USE_LPM,
+					.tx_buf = lock,
+					.tx_len = sizeof(lock),
+				};
+				msm_dsi_martini_transfer_lp_group(dsi->host, &lmsg, 1);
+			}
+			return ret;
+		}
+		if (table[i].wait_ms)
+			msleep(table[i].wait_ms);
+	}
+	return 0;
+}
+
+static const struct ams662zs01_dcs_cmd ams662zs01_seed_off_cmds[] = {
+	{ 3,  0, { 0xf0, 0x5a, 0x5a } },
+	{ 2,  0, { 0x62, 0x01 } },
+	{ 3,  0, { 0xf0, 0xa5, 0xa5 } },
+	{ 3,  0, { 0xf0, 0x5a, 0x5a } },
+	{ 2,  0, { 0x62, 0x21 } },
+	{ 3,  0, { 0xf0, 0xa5, 0xa5 } },
+};
+
+static const struct ams662zs01_dcs_cmd ams662zs01_seed_0_cmds[] = {
+	{ 3,  0, { 0xf0, 0x5a, 0x5a } },
+	{ 3,  0, { 0xb0, 0x03, 0x8f } },
+	{ 2,  0, { 0x8f, 0x05 } },
+	{ 3,  0, { 0xb0, 0x28, 0xf2 } },
+	{ 2,  0, { 0xf2, 0xce } },
+	{ 4,  0, { 0xb0, 0x01, 0x18, 0x68 } },
+	{ 15, 0, { 0x68, 0xe2, 0x1a, 0x1a, 0x1a, 0x82, 0x04, 0xf0, 0x80, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00 } },
+	{ 4,  0, { 0xb0, 0x00, 0x28, 0xf2 } },
+	{ 2,  0, { 0xf2, 0xc6 } },
+	{ 3,  0, { 0xf0, 0xa5, 0xa5 } },
+	{ 3,  0, { 0xf0, 0x5a, 0x5a } },
+	{ 4,  0, { 0x72, 0x2c, 0x21, 0x00 } },
+	{ 2,  0, { 0xf8, 0x00 } },
+	{ 2,  0, { 0x5d, 0x06 } },
+	{ 2,  0, { 0x62, 0x00 } },
+	{ 3,  0, { 0xb0, 0x01, 0x62 } },
+	{ 22, 0, { 0x62, 0xff, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff, 0x00, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff, 0x00, 0xff, 0xff, 0xff } },
+	{ 4, 24, { 0x72, 0x2c, 0x01, 0x00 } },
+	{ 3,  0, { 0xf0, 0xa5, 0xa5 } },
+};
+
+static const struct ams662zs01_dcs_cmd ams662zs01_seed_1_cmds[] = {
+	{ 3,  0, { 0xf0, 0x5a, 0x5a } },
+	{ 3,  0, { 0xb0, 0x03, 0x8f } },
+	{ 2,  0, { 0x8f, 0x25 } },
+	{ 3,  0, { 0xb0, 0x28, 0xf2 } },
+	{ 2,  0, { 0xf2, 0xce } },
+	{ 4,  0, { 0xb0, 0x01, 0x18, 0x68 } },
+	{ 15, 0, { 0x68, 0xe2, 0x1a, 0x1a, 0x1a, 0x82, 0x04, 0xf0, 0x80, 0x00, 0x00, 0x00, 0x00, 0xff, 0x00 } },
+	{ 4,  0, { 0xb0, 0x00, 0x28, 0xf2 } },
+	{ 2,  0, { 0xf2, 0xc6 } },
+	{ 3,  0, { 0xf0, 0xa5, 0xa5 } },
+	{ 3,  0, { 0xf0, 0x5a, 0x5a } },
+	{ 4,  0, { 0x72, 0x2c, 0x21, 0x00 } },
+	{ 2,  0, { 0xf8, 0x00 } },
+	{ 2,  0, { 0x5d, 0x06 } },
+	{ 2,  0, { 0x62, 0x00 } },
+	{ 3,  0, { 0xb0, 0x01, 0x62 } },
+	{ 22, 0, { 0x62, 0xd3, 0x01, 0x00, 0x19, 0xfd, 0x00, 0x0b, 0x04, 0xe2, 0x21, 0xe5, 0xe4, 0xde, 0x06, 0xec, 0xfa, 0xfd, 0x01, 0xff, 0xff, 0xff } },
+	{ 4, 24, { 0x72, 0x2c, 0x01, 0x00 } },
+	{ 3,  0, { 0xf0, 0xa5, 0xa5 } },
+};
+
+static const struct ams662zs01_dcs_cmd ams662zs01_seed_2_cmds[] = {
+	{ 3,  0, { 0xf0, 0x5a, 0x5a } },
+	{ 3,  0, { 0xb0, 0x03, 0x8f } },
+	{ 2,  0, { 0x8f, 0x05 } },
+	{ 3,  0, { 0xb0, 0x28, 0xf2 } },
+	{ 2,  0, { 0xf2, 0xce } },
+	{ 4,  0, { 0xb0, 0x01, 0x18, 0x68 } },
+	{ 15, 0, { 0x68, 0xe2, 0x1a, 0x1a, 0x1a, 0x82, 0x04, 0xf0, 0x80, 0x00, 0x00, 0x00, 0x00, 0xff, 0x90 } },
+	{ 4,  0, { 0xb0, 0x00, 0x28, 0xf2 } },
+	{ 2,  0, { 0xf2, 0xc6 } },
+	{ 3,  0, { 0xf0, 0xa5, 0xa5 } },
+	{ 3,  0, { 0xf0, 0x5a, 0x5a } },
+	{ 4,  0, { 0x72, 0x2c, 0x21, 0x00 } },
+	{ 2,  0, { 0xf8, 0x00 } },
+	{ 2,  0, { 0x5d, 0x06 } },
+	{ 2,  0, { 0x62, 0x00 } },
+	{ 3,  0, { 0xb0, 0x01, 0x62 } },
+	{ 22, 0, { 0x62, 0xe5, 0x02, 0x00, 0x1e, 0xf2, 0x04, 0x0b, 0x06, 0xe5, 0x28, 0xf3, 0xf7, 0xf8, 0x08, 0xff, 0xea, 0xf4, 0x02, 0xff, 0xff, 0xff } },
+	{ 4, 24, { 0x72, 0x2c, 0x01, 0x00 } },
+	{ 3,  0, { 0xf0, 0xa5, 0xa5 } },
+};
+
+static struct mipi_dsi_device *ams662zs01_find_dsi(void)
+{
+	struct device_node *pnode;
+	struct mipi_dsi_device *dsi;
+
+	pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+	if (!pnode)
+		pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01");
+	if (!pnode)
+		return NULL;
+	dsi = of_find_mipi_dsi_device_by_node(pnode);
+	of_node_put(pnode);
+	return dsi;
+}
+
+int ams662zs01_set_seed(u32 mode);
+int ams662zs01_set_seed(u32 mode)
+{
+	struct mipi_dsi_device *dsi = ams662zs01_find_dsi();
+	struct ams662zs01 *ctx;
+	const struct ams662zs01_dcs_cmd *table;
+	unsigned int count;
+	int ret = 0;
+
+	if (!dsi)
+		return -ENODEV;
+	ctx = mipi_dsi_get_drvdata(dsi);
+	if (!ctx) {
+		put_device(&dsi->dev);
+		return -EINVAL;
+	}
+
+	switch (mode) {
+	case 0:
+		table = ams662zs01_seed_off_cmds;
+		count = ARRAY_SIZE(ams662zs01_seed_off_cmds);
+		break;
+	case 100:
+		table = ams662zs01_seed_0_cmds;
+		count = ARRAY_SIZE(ams662zs01_seed_0_cmds);
+		break;
+	case 101:
+	case 103:
+		table = ams662zs01_seed_1_cmds;
+		count = ARRAY_SIZE(ams662zs01_seed_1_cmds);
+		break;
+	case 102:
+		table = ams662zs01_seed_2_cmds;
+		count = ARRAY_SIZE(ams662zs01_seed_2_cmds);
+		break;
+	default:
+		table = ams662zs01_seed_0_cmds;
+		count = ARRAY_SIZE(ams662zs01_seed_0_cmds);
+		break;
+	}
+
+	mutex_lock(&ctx->bl_lock);
+	if (ctx->bl_ready)
+		ret = ams662zs01_send_dcs_table(dsi, table, count);
+	dev_info(&dsi->dev, "AMS662ZS01 seed mode=%u ready=%d ret=%d\n",
+		 mode, ctx->bl_ready, ret);
+	mutex_unlock(&ctx->bl_lock);
+	put_device(&dsi->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(ams662zs01_set_seed);
+
+/* Stock AMS662ZS01 DVT AOD LP1 / NOLP / brightness + anti-green ELVSS (0xbb 0x1d) */
+static const struct ams662zs01_dcs_cmd ams662zs01_aod_high_cmds[] = {
+	{ 3,  0, { 0xf0, 0x5a, 0x5a } },
+	{ 2,  0, { 0x91, 0x01 } },
+	{ 2,  0, { 0x53, 0x24 } },
+	{ 2,  0, { 0xbb, 0x1d } },
+	{ 3,  0, { 0xf0, 0xa5, 0xa5 } },
+};
+
+static const struct ams662zs01_dcs_cmd ams662zs01_aod_low_cmds[] = {
+	{ 3,  0, { 0xf0, 0x5a, 0x5a } },
+	{ 2,  0, { 0x91, 0x01 } },
+	{ 2,  0, { 0x53, 0x25 } },
+	{ 2,  0, { 0xbb, 0x1d } },
+	{ 3,  0, { 0xf0, 0xa5, 0xa5 } },
+};
+
+static const struct ams662zs01_dcs_cmd ams662zs01_nolp_cmds[] = {
+	{ 3,  0, { 0xf0, 0x5a, 0x5a } },
+	{ 2,  0, { 0x91, 0x02 } },
+	{ 2,  0, { 0x53, 0x20 } },
+	{ 3, 20, { 0xf0, 0xa5, 0xa5 } },
+	{ 1,  0, { 0x29 } },
+};
+
+static int ams662zs01_apply_refresh_locked(struct mipi_dsi_device *dsi,
+					   struct ams662zs01 *ctx)
+{
+	const u8 unlock[] = { 0xf0, 0x5a, 0x5a };
+	const u8 freq[] = { 0x60, ctx->refresh_120hz ? AMS662ZS01_FREQ_120HZ : AMS662ZS01_FREQ_60HZ, 0x00 };
+	const u8 update[] = { 0xf7, 0x0f };
+	const u8 lock[] = { 0xf0, 0xa5, 0xa5 };
+	struct mipi_dsi_msg msgs[4] = {
+		{
+			.channel = dsi->channel,
+			.type = MIPI_DSI_DCS_LONG_WRITE,
+			.flags = MIPI_DSI_MSG_USE_LPM,
+			.tx_buf = unlock,
+			.tx_len = sizeof(unlock),
+		},
+		{
+			.channel = dsi->channel,
+			.type = MIPI_DSI_DCS_LONG_WRITE,
+			.flags = MIPI_DSI_MSG_USE_LPM,
+			.tx_buf = freq,
+			.tx_len = sizeof(freq),
+		},
+		{
+			.channel = dsi->channel,
+			.type = MIPI_DSI_DCS_SHORT_WRITE_PARAM,
+			.flags = MIPI_DSI_MSG_USE_LPM,
+			.tx_buf = update,
+			.tx_len = sizeof(update),
+		},
+		{
+			.channel = dsi->channel,
+			.type = MIPI_DSI_DCS_LONG_WRITE,
+			.flags = MIPI_DSI_MSG_USE_LPM,
+			.tx_buf = lock,
+			.tx_len = sizeof(lock),
+		},
+	};
+
+	return msm_dsi_martini_transfer_lp_group(dsi->host, msgs, ARRAY_SIZE(msgs));
+}
+
+static int ams662zs01_apply_aod_locked(struct mipi_dsi_device *dsi,
+				       struct ams662zs01 *ctx)
+{
+	if (ctx->aod_light_mode == 1)
+		return ams662zs01_send_dcs_table(dsi, ams662zs01_aod_low_cmds,
+						 ARRAY_SIZE(ams662zs01_aod_low_cmds));
+	return ams662zs01_send_dcs_table(dsi, ams662zs01_aod_high_cmds,
+					 ARRAY_SIZE(ams662zs01_aod_high_cmds));
+}
+
+int ams662zs01_set_aod_light_mode(u32 mode);
+int ams662zs01_set_aod_light_mode(u32 mode)
+{
+	struct mipi_dsi_device *dsi = ams662zs01_find_dsi();
+	struct ams662zs01 *ctx;
+	int ret = 0;
+
+	if (!dsi)
+		return -ENODEV;
+	ctx = mipi_dsi_get_drvdata(dsi);
+	if (!ctx) {
+		put_device(&dsi->dev);
+		return -EINVAL;
+	}
+
+	mutex_lock(&ctx->bl_lock);
+	ctx->aod_light_mode = mode;
+	if (ctx->bl_ready && ctx->in_aod && !ctx->fod_hbm_active)
+		ret = ams662zs01_apply_aod_locked(dsi, ctx);
+	dev_info(&dsi->dev, "AMS662ZS01 aod_light_mode=%u in_aod=%d ready=%d ret=%d\n",
+		 mode, ctx->in_aod, ctx->bl_ready, ret);
+	mutex_unlock(&ctx->bl_lock);
+	put_device(&dsi->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(ams662zs01_set_aod_light_mode);
+
+int ams662zs01_set_power_status(int status);
+int ams662zs01_set_power_status(int status)
+{
+	struct mipi_dsi_device *dsi = ams662zs01_find_dsi();
+	struct ams662zs01 *ctx;
+	int ret = 0;
+
+	if (!dsi)
+		return -ENODEV;
+	ctx = mipi_dsi_get_drvdata(dsi);
+	if (!ctx) {
+		put_device(&dsi->dev);
+		return -EINVAL;
+	}
+
+	mutex_lock(&ctx->bl_lock);
+	if (status == 1 || status == 3) {
+		/* OPLUS_DISPLAY_POWER_DOZE (1) or DOZE_SUSPEND (3) */
+		bool entering = !ctx->in_aod;
+
+		ctx->in_aod = true;
+		if (entering && ctx->bl_ready && !ctx->fod_hbm_active && !ctx->need_display_on)
+			ret = ams662zs01_apply_aod_locked(dsi, ctx);
+	} else if (status == 2) {
+		/* OPLUS_DISPLAY_POWER_ON (2) */
+		if (ctx->in_aod) {
+			ctx->in_aod = false;
+			if (ctx->bl_ready && !ctx->fod_hbm_active) {
+				ret = ams662zs01_send_dcs_table(dsi, ams662zs01_nolp_cmds,
+								ARRAY_SIZE(ams662zs01_nolp_cmds));
+				ctx->brightness_range = AMS662ZS01_RANGE_NORMAL;
+				/* Exiting Samsung AOD resets DDIC scan rate to 60 Hz; restore 120 Hz immediately! */
+				if (!ret && ctx->refresh_120hz)
+					ams662zs01_apply_refresh_locked(dsi, ctx);
+				if (!ret && ctx->panel.backlight) {
+					u16 bl = backlight_get_brightness(ctx->panel.backlight);
+					if (ctx->stock_hbm && bl > AMS662ZS01_NORMAL_MAX_BRIGHTNESS) {
+						if (!ams662zs01_hbm_switch(dsi, true))
+							ctx->brightness_range = AMS662ZS01_RANGE_HIGH;
+					}
+					mipi_dsi_dcs_set_display_brightness_large(dsi, bl);
+				}
+			}
+		}
+	} else if (status == 0) {
+		/* OPLUS_DISPLAY_POWER_OFF (0) */
+		ctx->in_aod = false;
+	}
+	dev_info(&dsi->dev, "AMS662ZS01 power_status=%d in_aod=%d ready=%d ret=%d\n",
+		 status, ctx->in_aod, ctx->bl_ready, ret);
+	mutex_unlock(&ctx->bl_lock);
+	put_device(&dsi->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(ams662zs01_set_power_status);
+
+int ams662zs01_set_hbm(bool on);
+int ams662zs01_set_hbm(bool on)
+{
+	struct mipi_dsi_device *dsi = ams662zs01_find_dsi();
+	struct ams662zs01 *ctx;
+	int ret = 0;
+
+	if (!dsi)
+		return -ENODEV;
+	ctx = mipi_dsi_get_drvdata(dsi);
+	if (!ctx) {
+		put_device(&dsi->dev);
+		return -EINVAL;
+	}
+
+	mutex_lock(&ctx->bl_lock);
+	ctx->fod_hbm_active = on;
+	if (ctx->bl_ready) {
+		if (on && ctx->in_aod)
+			ams662zs01_send_dcs_table(dsi, ams662zs01_nolp_cmds,
+						  ARRAY_SIZE(ams662zs01_nolp_cmds));
+		ret = ams662zs01_hbm_switch(dsi, on);
+		if (!ret) {
+			ctx->brightness_range = on ? AMS662ZS01_RANGE_HIGH :
+						     AMS662ZS01_RANGE_NORMAL;
+			if (!on) {
+				if (ctx->in_aod) {
+					ams662zs01_apply_aod_locked(dsi, ctx);
+				} else {
+					if (ctx->refresh_120hz)
+						ams662zs01_apply_refresh_locked(dsi, ctx);
+					if (ctx->panel.backlight) {
+						u16 bl = backlight_get_brightness(ctx->panel.backlight);
+						mipi_dsi_dcs_set_display_brightness_large(dsi, bl);
+					}
+				}
+			}
+		}
+	}
+	dev_info(&dsi->dev, "AMS662ZS01 FOD hbm=%d in_aod=%d ready=%d ret=%d\n",
+		 on, ctx->in_aod, ctx->bl_ready, ret);
+	mutex_unlock(&ctx->bl_lock);
+	put_device(&dsi->dev);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(ams662zs01_set_hbm);
+
 /* The pre-existing DSI manager carries the vendor rate-switch hook. */
 int ams662zs01_set_refresh_120(struct device_node *node, bool enabled);
 int ams662zs01_set_refresh_120(struct device_node *node, bool enabled)
 {
-	return 0;
+	struct mipi_dsi_device *dsi;
+	struct ams662zs01 *ctx;
+	int ret = 0;
+
+	if (!of_device_is_compatible(node, "samsung,ams662zs01-dvt"))
+		return 0;
+
+	dsi = of_find_mipi_dsi_device_by_node(node);
+	if (!dsi)
+		return -ENODEV;
+
+	ctx = mipi_dsi_get_drvdata(dsi);
+	if (!ctx || (enabled && !ctx->supports_120hz)) {
+		ret = -EINVAL;
+	} else {
+		bool changed = (ctx->refresh_120hz != enabled);
+		ctx->refresh_120hz = enabled;
+		mutex_lock(&ctx->bl_lock);
+		if (changed && ctx->bl_ready) {
+			ret = ams662zs01_apply_refresh_locked(dsi, ctx);
+			dev_info(&dsi->dev, "AMS662ZS01 live refresh=%uHz ret=%d\n",
+				 enabled ? 120 : 60, ret);
+		}
+		mutex_unlock(&ctx->bl_lock);
+	}
+
+	put_device(&dsi->dev);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(ams662zs01_set_refresh_120);
 

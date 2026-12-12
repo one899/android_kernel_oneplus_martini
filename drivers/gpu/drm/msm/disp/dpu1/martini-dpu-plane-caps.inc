@@ -53,6 +53,10 @@ static int martini_dpu_add_plane_caps(struct drm_plane *plane,
 	for (i = 0; i < plane->format_count; i++) {
 		u32 format = plane->format_types[i];
 
+		/* Route 10-bit P010 HDR video through GPU RenderEngine for proper PQ/HLG tonemapping */
+		if (format == DRM_FORMAT_P010)
+			continue;
+
 		for (j = 0; j < plane->modifier_count; j++) {
 			u64 modifier = plane->modifiers[j];
 

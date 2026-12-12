@@ -815,6 +815,60 @@ static void _dpu_crtc_get_pcc_coeff(struct drm_crtc_state *state,
 	cfg->b.b = CONVERT_S3_15(ctm->matrix[8]);
 }
 
+
+/* Safe per-CRTC SDE_DSPP_PCC_V4 handler for ColorOS color temperature */
+struct martini_drm_msm_pcc_coeff {
+	u32 c, r, g, b, rg, gb, rb, rgb;
+};
+
+struct martini_drm_msm_pcc {
+	u64 flags;
+	struct martini_drm_msm_pcc_coeff r;
+	struct martini_drm_msm_pcc_coeff g;
+	struct martini_drm_msm_pcc_coeff b;
+	u32 r_rr, r_gg, r_bb;
+	u32 g_rr, g_gg, g_bb;
+	u32 b_rr, b_gg, b_bb;
+};
+
+#define MARTINI_MAX_CRTCS 8
+static struct dpu_hw_pcc_cfg g_martini_pcc_cfg[MARTINI_MAX_CRTCS];
+static bool g_martini_pcc_valid[MARTINI_MAX_CRTCS];
+
+int martini_sde_set_pcc(struct drm_crtc *crtc, struct drm_crtc_state *state, u64 val);
+int martini_sde_set_pcc(struct drm_crtc *crtc, struct drm_crtc_state *state, u64 val)
+{
+	unsigned int idx = drm_crtc_index(crtc);
+	struct martini_drm_msm_pcc upcc;
+
+	if (idx >= MARTINI_MAX_CRTCS)
+		return 0;
+
+	if (!val) {
+		g_martini_pcc_valid[idx] = false;
+		state->color_mgmt_changed = true;
+		return 0;
+	}
+
+	if (copy_from_user(&upcc, u64_to_user_ptr(val), sizeof(upcc)))
+		return -EFAULT;
+
+	memset(&g_martini_pcc_cfg[idx], 0, sizeof(g_martini_pcc_cfg[idx]));
+	g_martini_pcc_cfg[idx].r.r = upcc.r.r;
+	g_martini_pcc_cfg[idx].r.g = upcc.r.g;
+	g_martini_pcc_cfg[idx].r.b = upcc.r.b;
+	g_martini_pcc_cfg[idx].g.r = upcc.g.r;
+	g_martini_pcc_cfg[idx].g.g = upcc.g.g;
+	g_martini_pcc_cfg[idx].g.b = upcc.g.b;
+	g_martini_pcc_cfg[idx].b.r = upcc.b.r;
+	g_martini_pcc_cfg[idx].b.g = upcc.b.g;
+	g_martini_pcc_cfg[idx].b.b = upcc.b.b;
+	g_martini_pcc_valid[idx] = true;
+	state->color_mgmt_changed = true;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(martini_sde_set_pcc);
+
 static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 {
 	struct drm_crtc_state *state = crtc->state;
@@ -836,7 +890,10 @@ static void _dpu_crtc_setup_cp_blocks(struct drm_crtc *crtc)
 		if (!dspp || !dspp->ops.setup_pcc)
 			continue;
 
-		if (!state->ctm) {
+		if (drm_crtc_index(crtc) < MARTINI_MAX_CRTCS &&
+		    g_martini_pcc_valid[drm_crtc_index(crtc)]) {
+			dspp->ops.setup_pcc(dspp, &g_martini_pcc_cfg[drm_crtc_index(crtc)]);
+		} else if (!state->ctm) {
 			dspp->ops.setup_pcc(dspp, NULL);
 		} else {
 			_dpu_crtc_get_pcc_coeff(state, &cfg);
@@ -1374,7 +1431,7 @@ static struct msm_display_topology dpu_crtc_get_topology(
 	else
 		topology.num_lm = 1;
 
-	if (crtc_state->ctm)
+	if (crtc_state->ctm || of_machine_is_compatible("oneplus,martini"))
 		topology.num_dspp = topology.num_lm;
 
 	return topology;

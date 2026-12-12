@@ -394,6 +394,9 @@ static s32 __user *get_out_fence_for_connector(struct drm_atomic_state *state,
 }
 
 /* These names are only exposed by the Martini DPU/DSI drivers. */
+extern int __weak martini_sde_set_pcc(struct drm_crtc *crtc, struct drm_crtc_state *state, u64 val);
+int __weak martini_sde_set_pcc(struct drm_crtc *crtc, struct drm_crtc_state *state, u64 val) { return 0; }
+
 static bool martini_sde_property(struct drm_property *property, const char *name)
 {
 	return !strcmp(property->dev->driver->name, "msm_drm") &&
@@ -424,6 +427,8 @@ static int drm_atomic_crtc_set_property(struct drm_crtc *crtc,
 	if (martini_sde_property(property, "output_fence"))
 		return martini_sde_set_fence_ptr(
 			&state->state->crtcs[drm_crtc_index(crtc)].sde_output_fence_ptr, val);
+	if (martini_sde_property(property, "SDE_DSPP_PCC_V4"))
+		return martini_sde_set_pcc(crtc, state, val);
 	if (property == config->prop_active)
 		state->active = val;
 	else if (property == config->prop_mode_id) {
@@ -504,7 +509,8 @@ drm_atomic_crtc_get_property(struct drm_crtc *crtc,
 	else if (property == config->gamma_lut_property)
 		*val = (state->gamma_lut) ? state->gamma_lut->base.id : 0;
 	else if (property == config->prop_out_fence_ptr ||
-		 martini_sde_property(property, "output_fence"))
+		 martini_sde_property(property, "output_fence") ||
+		 martini_sde_property(property, "SDE_DSPP_PCC_V4"))
 		*val = 0;
 	else if (property == crtc->scaling_filter_property)
 		*val = state->scaling_filter;

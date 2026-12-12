@@ -60,5 +60,11 @@ static int martini_dpu_add_crtc_caps(struct drm_crtc *crtc, struct dpu_kms *kms)
 	if (!property)
 		return -ENOMEM;
 	drm_object_attach_property(&crtc->base, property, 0);
+
+	property = drm_property_create_range(dev, DRM_MODE_PROP_ATOMIC,
+					     "SDE_DSPP_PCC_V4", 0, U64_MAX);
+	if (!property)
+		return -ENOMEM;
+	drm_object_attach_property(&crtc->base, property, 0);
 	return 0;
 }

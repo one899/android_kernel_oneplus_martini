@@ -12,7 +12,11 @@
 #include "msm_atomic_trace.h"
 #include "msm_drv.h"
 #include "msm_gem.h"
+#include <linux/of.h>
 #include "msm_kms.h"
+
+extern int ams662zs01_set_refresh_120(struct device_node *node, bool enabled);
+extern void dpu_encoder_martini_update_te_for_crtc(struct drm_crtc *crtc, const struct drm_display_mode *mode);
 
 /*
  * Helpers to control vblanks while we flush.. basically just to ensure
@@ -209,7 +213,33 @@ int msm_atomic_check(struct drm_device *dev, struct drm_atomic_state *state)
 	if (ret)
 		return ret;
 
-	return drm_atomic_helper_check(dev, state);
+	ret = drm_atomic_helper_check(dev, state);
+	if (ret)
+		return ret;
+
+	/* Seamless 60<->120 Hz switch on Martini command-mode panel:
+	 * Same 1080x2400 active panel, identical DSC & DSI link clock ->
+	 * clear mode_changed to skip full panel off/on (370ms blanking)
+	 * and issue only the hot DCS refresh switch command in commit_tail.
+	 */
+	if (of_machine_is_compatible("oneplus,martini")) {
+		struct drm_crtc *crtc;
+		struct drm_crtc_state *old_cs, *new_cs;
+		int i;
+
+		for_each_oldnew_crtc_in_state(state, crtc, old_cs, new_cs, i) {
+			if (old_cs->enable && new_cs->enable &&
+			    old_cs->active && new_cs->active &&
+			    new_cs->mode_changed && !new_cs->active_changed &&
+			    !new_cs->connectors_changed &&
+			    old_cs->mode.hdisplay == new_cs->mode.hdisplay &&
+			    old_cs->mode.vdisplay == new_cs->mode.vdisplay &&
+			    drm_mode_vrefresh(&old_cs->mode) != drm_mode_vrefresh(&new_cs->mode)) {
+				new_cs->mode_changed = false;
+			}
+		}
+	}
+	return 0;
 }
 
 void msm_atomic_commit_tail(struct drm_atomic_state *state)
@@ -251,6 +281,102 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 	/*
 	 * Push atomic updates down to hardware:
 	 */
+	if (of_machine_is_compatible("oneplus,martini")) {
+		struct drm_crtc *crtc;
+		struct drm_crtc_state *old_cs, *new_cs;
+		int i;
+
+		for_each_oldnew_crtc_in_state(state, crtc, old_cs, new_cs, i) {
+			if (old_cs->enable && new_cs->enable &&
+			    old_cs->active && new_cs->active &&
+			    !new_cs->mode_changed && !new_cs->active_changed &&
+			    old_cs->mode.hdisplay == new_cs->mode.hdisplay &&
+			    old_cs->mode.vdisplay == new_cs->mode.vdisplay &&
+			    drm_mode_vrefresh(&old_cs->mode) != drm_mode_vrefresh(&new_cs->mode)) {
+				struct device_node *pnode =
+					of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
+				if (!pnode)
+					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01");
+				crtc->mode = new_cs->mode;
+				if (pnode) {
+					ams662zs01_set_refresh_120(pnode,
+						drm_mode_vrefresh(&new_cs->mode) > 60);
+					of_node_put(pnode);
+				}
+				dpu_encoder_martini_update_te_for_crtc(crtc, &new_cs->mode);
+			}
+		}
+	}
 	drm_atomic_helper_commit_modeset_disables(dev, state);
 	drm_atomic_helper_commit_planes(dev, state, 0);
 	drm_atomic_helper_commit_modeset_enables(dev, state);

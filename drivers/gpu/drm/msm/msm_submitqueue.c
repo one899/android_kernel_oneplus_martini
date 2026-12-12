@@ -183,6 +183,14 @@ int msm_submitqueue_create(struct drm_device *drm, struct msm_context *ctx,
 	if (!priv->gpu)
 		return -ENODEV;
 
+	/* ColorOS GPU unfair scheduling: boost UI/SurfaceFlinger/RenderThread to prio 0 */
+	if (prio > 0 && !(flags & MSM_SUBMITQUEUE_VM_BIND) &&
+	    (!strncmp(current->comm, "surfaceflinger", 14) ||
+	     !strncmp(current->comm, "RenderThread", 12) ||
+	     !strncmp(current->comm, "RenderEngine", 12) ||
+	     !strncmp(current->comm, "composer-servic", 15)))
+		prio = 0;
+
 	if (flags & MSM_SUBMITQUEUE_VM_BIND) {
 		unsigned sz;
 
