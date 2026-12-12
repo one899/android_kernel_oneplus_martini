@@ -276,6 +276,9 @@ static int c_show(struct seq_file *m, void *v)
 
 	trace_android_rvh_cpuinfo_c_show(m);
 
+	if (cpu == cpumask_last(cpu_online_mask))
+		seq_puts(m, "Hardware\t: Qualcomm Technologies, Inc SM8350\n");
+
 	return 0;
 }
 

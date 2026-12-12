@@ -250,7 +250,8 @@ void martini_probe_note(unsigned int row, const char *stage, const char *name, i
 	strscpy(record, line, TEXT_COLS);
 	if (READ_ONCE(trace_hal)) {
 		/* Keep new activity and failures, not passed board checks. */
-		compact_keep[row] = row == 14 || row == 15 || row == 26 || row == 27 ||
+		compact_keep[row] = row == 3 || row == 4 ||
+			row == 14 || row == 15 || row == 26 || row == 27 ||
 			(row == 28 && strcmp(name, "misc register")) ||
 			(row >= 29 && row <= 34) ||
 			(row >= 36 && row <= 39 && READ_ONCE(trace_km_audit)) ||
@@ -263,7 +264,7 @@ void martini_probe_note(unsigned int row, const char *stage, const char *name, i
 	}
 	raw_spin_unlock_irqrestore(&probe_lock, flags);
 	/* Clock warnings can run with the clock enable lock held. */
-	if (row == 5 || READ_ONCE(trace_hal) || READ_ONCE(panicked) ||
+	if (row == 5 || (READ_ONCE(trace_hal) && row != 3 && row != 4) || READ_ONCE(panicked) ||
 	    atomic_cmpxchg(&drawing, 0, 1))
 		return;
 	draw_status_row(row, line);
