@@ -81,3 +81,10 @@ obj-$(CONFIG_PKVM_IOMMU_TEMPLATE)  += pkvm-iommu-temp/
 
 obj-y += martini-fbprintk.o martini-oplus-manifest.o martini-ice-probe.o
 
+
+obj-$(CONFIG_NFC_NQ) += nq-nci.o
+
+obj-$(CONFIG_OPLUS_GOODIX_OPTICAL_FP) += goodix_optical_fp.o
+
+
+obj-$(CONFIG_I2C) += tri_state_key/
