@@ -97,6 +97,29 @@ fail:
 	return ret < 0 ? ret : -EIO;
 }
 
+int martini_hwkm_v1_resume_check(struct martini_hwkm_v1 *ctx)
+{
+	const u32 expected = 0x0d807100 | 0x7000;
+	u32 value;
+	int ret;
+
+	guard(mutex)(&ctx->lock);
+	if (ctx->failed || !ctx->ready)
+		return -EIO;
+	ret = readl_poll_timeout(ctx->ice + MARTINI_ICE_BIST, value,
+				 !(value & MARTINI_ICE_BIST_BUSY), 50, 5000);
+	if (ret) {
+		ctx->ready = false;
+		return ret;
+	}
+	value = readl(ctx->ice + MARTINI_ICE_CONTROL);
+	if ((value & expected) != expected) {
+		ctx->ready = false;
+		return -EIO;
+	}
+	return 0;
+}
+
 void martini_hwkm_v1_publish(struct martini_hwkm_v1 *ctx)
 {
 	guard(mutex)(&ctx->lock);

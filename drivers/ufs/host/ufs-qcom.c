@@ -232,7 +232,20 @@ static int ufs_qcom_ice_init(struct ufs_qcom_host *host)
 
 static inline int ufs_qcom_ice_resume(struct ufs_qcom_host *host)
 {
-	if (!host->martini_hwkm && (host->hba->caps & UFSHCD_CAP_CRYPTO))
+	if (host->martini_hwkm) {
+		if (!ufshcd_is_link_off(host->hba)) {
+			int ret = martini_hwkm_v1_resume_check(host->martini_hwkm);
+
+			if (ret) {
+				martini_ufs_crypto_fence(to_hba_priv(host->hba)->martini_crypto);
+				dev_err(host->hba->dev,
+					"MARTINI618_HWKM_V1 resume check failed: %d\n", ret);
+			}
+			return ret;
+		}
+		return 0;
+	}
+	if (host->hba->caps & UFSHCD_CAP_CRYPTO)
 		return qcom_ice_resume(host->ice);
 
 	return 0;
@@ -287,9 +300,15 @@ static int ufs_qcom_ice_derive_sw_secret(struct blk_crypto_profile *profile,
 	struct ufs_hba *hba = ufs_hba_from_crypto_profile(profile);
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
-	if (host->martini_hwkm)
-		return martini_ufs_hwkm_commit(host,
+	if (host->martini_hwkm) {
+		int err;
+
+		ufshcd_hold(hba);
+		err = martini_ufs_hwkm_commit(host,
 			martini_hwkm_v1_derive(host->martini_hwkm, eph_key, eph_key_size, sw_secret));
+		ufshcd_release(hba);
+		return err;
+	}
 	return qcom_ice_derive_sw_secret(host->ice, eph_key, eph_key_size,
 					 sw_secret);
 }
@@ -372,6 +391,13 @@ static void ufs_qcom_disable_lane_clks(struct ufs_qcom_host *host)
 static int ufs_qcom_enable_lane_clks(struct ufs_qcom_host *host)
 {
 	int err;
+
+	/*
+	 * Hibern8 exit and the HCE reset path can both follow the clock
+	 * setup callback. Only take one bulk vote per matching disable.
+	 */
+	if (host->is_lane_clks_enabled)
+		return 0;
 
 	err = clk_bulk_prepare_enable(host->num_clks, host->clks);
 	if (err)
@@ -755,8 +781,12 @@ static int ufs_qcom_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 {
 	struct ufs_qcom_host *host = ufshcd_get_variant(hba);
 
-	if (host->martini_hwkm && status == PRE_CHANGE && pm_op != UFS_SHUTDOWN_PM)
-		return -EBUSY;
+	if (host->martini_hwkm && status == PRE_CHANGE) {
+		if (pm_op == UFS_SYSTEM_PM && hba->spm_lvl < UFS_PM_LVL_5)
+			return -EBUSY;
+		if (pm_op == UFS_RUNTIME_PM && hba->rpm_lvl >= UFS_PM_LVL_5)
+			return -EBUSY;
+	}
 	if (status == PRE_CHANGE)
 		return 0;
 

@@ -85,9 +85,16 @@ static int martini_ufs_hwkm_init(struct ufs_qcom_host *host)
 	recovery->backend = host->martini_hwkm;
 	to_hba_priv(hba)->martini_crypto = recovery;
 	hba->caps |= UFSHCD_CAP_CRYPTO;
-	/* Keep ICE powered while slot retention across low-power states is unverified. */
-	hba->caps &= ~(UFSHCD_CAP_CLK_GATING | UFSHCD_CAP_CLK_SCALING |
-		       UFSHCD_CAP_AGGR_POWER_COLLAPSE | UFSHCD_CAP_RPM_AUTOSUSPEND);
+	/*
+	 * System suspend collapses ufs_phy_gdsc (PWRSTS_OFF_ON), so force
+	 * LINK_OFF (UFS_PM_LVL_5) to fence, reset, and replay all HWKM keys
+	 * across system sleep. Runtime PM uses UFS_PM_LVL_3 (SLEEP+HIBERN8)
+	 * with ufs_phy_gdsc kept powered, so keep aggressive HBA power collapse
+	 * disabled while enabling clk gating, clk scaling, and RPM autosuspend.
+	 */
+	hba->spm_lvl = UFS_PM_LVL_5;
+	hba->rpm_lvl = UFS_PM_LVL_3;
+	hba->caps &= ~UFSHCD_CAP_AGGR_POWER_COLLAPSE;
 	hba->quirks |= UFSHCD_QUIRK_CUSTOM_CRYPTO_PROFILE | UFSHCD_QUIRK_BROKEN_AUTO_HIBERN8;
 	return 0;
 }

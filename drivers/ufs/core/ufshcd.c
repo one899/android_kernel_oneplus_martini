@@ -2757,7 +2757,8 @@ static void ufshcd_sgl_to_prdt(struct ufs_hba *hba, struct ufshcd_lrb *lrbp, int
  *
  * Return: 0 in case of success, non-zero value in case of failure.
  */
-static int ufshcd_map_sg(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
+static int ufshcd_map_sg(struct ufs_hba *hba, struct ufshcd_lrb *lrbp,
+			 bool unwind_on_error)
 {
 	struct scsi_cmnd *cmd = lrbp->cmd;
 	int sg_segments = scsi_dma_map(cmd);
@@ -2775,9 +2776,14 @@ static int ufshcd_map_sg(struct ufs_hba *hba, struct ufshcd_lrb *lrbp)
 	 */
 	err = 0;
 	trace_android_vh_ufs_fill_prdt(hba, lrbp, sg_segments, &err);
-	if (err)
-		return err;
-	return ufshcd_crypto_fill_prdt(hba, lrbp);
+	if (!err)
+		err = ufshcd_crypto_fill_prdt(hba, lrbp);
+	/* At this point scsi_dma_map() succeeded. */
+	if (err && unwind_on_error) {
+		scsi_dma_unmap(cmd);
+		ufshcd_crypto_clear_prdt(hba, lrbp);
+	}
+	return err;
 }
 
 /**
@@ -3054,6 +3060,53 @@ static void ufshcd_init_lrb(struct ufs_hba *hba, struct ufshcd_lrb *lrb, int i)
 	lrb->ucd_prdt_dma_addr = cmd_desc_element_addr + prdt_offset;
 }
 
+#ifdef CONFIG_SCSI_UFS_CRYPTO
+#include "martini-ufs-crypto-recovery.inc"
+
+/* Complete only terminal failures; a retry must not modify the command. */
+static int ufshcd_martini_crypto_reject(struct scsi_cmnd *cmd, int err)
+{
+	if (err == -EAGAIN)
+		return SCSI_MLQUEUE_HOST_BUSY;
+
+	scsi_set_resid(cmd, scsi_bufflen(cmd));
+	set_host_byte(cmd, DID_BAD_TARGET);
+	scsi_done(cmd);
+	return 0;
+}
+
+static int ufshcd_martini_crypto_admit(struct ufs_hba *hba, struct scsi_cmnd *cmd,
+				      struct martini_ufs_crypto_recovery **submit, u64 *epoch)
+{
+	struct martini_ufs_crypto_recovery *recovery;
+	const struct blk_crypto_profile *profile = &hba->crypto_profile;
+	struct request *rq;
+	unsigned int slot;
+	int err;
+
+	recovery = smp_load_acquire(&to_hba_priv(hba)->martini_crypto);
+	if (!recovery)
+		return 0;
+	rq = scsi_cmd_to_rq(cmd);
+	if (!rq->crypt_ctx && !rq->crypt_keyslot)
+		return 0;
+	if (!rq->crypt_ctx || !rq->crypt_keyslot || !rq->q ||
+	    READ_ONCE(rq->q->crypto_profile) != profile ||
+	    !blk_crypto_keyslot_matches(rq->crypt_keyslot, profile,
+					rq->crypt_ctx->bc_key))
+		return -EIO;
+
+	slot = blk_crypto_keyslot_index(rq->crypt_keyslot);
+	if (slot >= profile->num_slots || slot > U8_MAX)
+		return -EIO;
+
+	err = martini_ufs_crypto_snapshot(recovery, profile, epoch);
+	if (!err)
+		*submit = recovery;
+	return err;
+}
+#endif
+
 /**
  * ufshcd_queuecommand - main entry point for SCSI requests
  * @host: SCSI host pointer
@@ -3068,6 +3121,11 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 	struct ufshcd_lrb *lrbp;
 	int err = 0;
 	struct ufs_hw_queue *hwq = NULL;
+	bool guarded = false;
+#ifdef CONFIG_SCSI_UFS_CRYPTO
+	struct martini_ufs_crypto_recovery *submit = NULL;
+	u64 epoch = 0;
+#endif
 
 	switch (hba->ufshcd_state) {
 	case UFSHCD_STATE_OPERATIONAL:
@@ -3112,32 +3170,57 @@ static int ufshcd_queuecommand(struct Scsi_Host *host, struct scsi_cmnd *cmd)
 		goto out;
 	}
 
-	hba->req_abort_count = 0;
+#ifdef CONFIG_SCSI_UFS_CRYPTO
+	err = ufshcd_martini_crypto_admit(hba, cmd, &submit, &epoch);
+	if (err) {
+		err = ufshcd_martini_crypto_reject(cmd, err);
+		goto out;
+	}
+	guarded = submit != NULL;
+#endif
+	if (!guarded)
+		hba->req_abort_count = 0;
 
 	ufshcd_hold(hba);
 
+#ifdef CONFIG_SCSI_UFS_CRYPTO
+	/* Hold may enter ungate work and recovery, so take the lease after it. */
+	if (guarded) {
+		err = martini_ufs_crypto_get_submit(submit, epoch);
+		if (err) {
+			ufshcd_release(hba);
+			err = ufshcd_martini_crypto_reject(cmd, err);
+			goto out;
+		}
+		hba->req_abort_count = 0;
+	}
+#endif
 	lrbp = &hba->lrb[tag];
 
 	ufshcd_setup_scsi_cmd(hba, lrbp, cmd, ufshcd_scsi_to_upiu_lun(cmd->device->lun), tag);
 
 	trace_android_vh_ufs_prepare_command(hba, scsi_cmd_to_rq(cmd), lrbp,
 					     &err);
-	if (err) {
-		ufshcd_release(hba);
-		goto out;
-	}
+	if (err)
+		goto release;
 
-	err = ufshcd_map_sg(hba, lrbp);
-	if (err) {
-		ufshcd_release(hba);
-		goto out;
-	}
+	err = ufshcd_map_sg(hba, lrbp, guarded);
+	if (err)
+		goto release;
 
 	if (hba->mcq_enabled)
 		hwq = ufshcd_mcq_req_to_hwq(hba, scsi_cmd_to_rq(cmd));
 
 	ufshcd_send_command(hba, tag, hwq);
+	goto put_submit;
 
+release:
+	ufshcd_release(hba);
+put_submit:
+#ifdef CONFIG_SCSI_UFS_CRYPTO
+	if (guarded)
+		martini_ufs_crypto_put_submit(submit);
+#endif
 out:
 	if (ufs_trigger_eh(hba)) {
 		unsigned long flags;
@@ -5108,9 +5191,30 @@ EXPORT_SYMBOL_GPL(ufshcd_make_hba_operational);
  * ufshcd_hba_stop - Send controller to reset state
  * @hba: per adapter instance
  */
+static bool ufshcd_martini_crypto_enabled(struct ufs_hba *hba)
+{
+#ifdef CONFIG_SCSI_UFS_CRYPTO
+	return !!to_hba_priv(hba)->martini_crypto;
+#else
+	return false;
+#endif
+}
+
 void ufshcd_hba_stop(struct ufs_hba *hba)
 {
 	int err;
+#ifdef CONFIG_SCSI_UFS_CRYPTO
+	struct martini_ufs_crypto_recovery *recovery = to_hba_priv(hba)->martini_crypto;
+
+	if (recovery) {
+		martini_ufs_crypto_fence(recovery);
+		if (martini_ufs_crypto_wait_submitters(recovery, msecs_to_jiffies(1000))) {
+			dev_err(hba->dev, "MARTINI618: UFS submitters did not drain\n");
+			return;
+		}
+		recovery->invalidate_slots(recovery->backend);
+	}
+#endif
 
 	ufshcd_disable_irq(hba);
 	ufshcd_writel(hba, CONTROLLER_DISABLE,  REG_CONTROLLER_ENABLE);
@@ -5118,8 +5222,13 @@ void ufshcd_hba_stop(struct ufs_hba *hba)
 					CONTROLLER_ENABLE, CONTROLLER_DISABLE,
 					10, 1);
 	ufshcd_enable_irq(hba);
-	if (err)
+	if (err) {
+#ifdef CONFIG_SCSI_UFS_CRYPTO
+		if (recovery)
+			martini_ufs_crypto_fail(recovery);
+#endif
 		dev_err(hba->dev, "%s: Controller disable failed\n", __func__);
+	}
 }
 EXPORT_SYMBOL_GPL(ufshcd_hba_stop);
 
@@ -5135,7 +5244,8 @@ EXPORT_SYMBOL_GPL(ufshcd_hba_stop);
  */
 static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 {
-	int retry;
+	bool martini_crypto = ufshcd_martini_crypto_enabled(hba);
+	int retry, err;
 
 	for (retry = 3; retry > 0; retry--) {
 		if (ufshcd_is_hba_active(hba))
@@ -5145,7 +5255,11 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 		/* UniPro link is disabled at this point */
 		ufshcd_set_link_off(hba);
 
-		ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		if (martini_crypto && ufshcd_is_hba_active(hba))
+			return -EIO;
+		err = ufshcd_vops_hce_enable_notify(hba, PRE_CHANGE);
+		if (martini_crypto && err)
+			return err;
 
 		/* start controller initialization sequence */
 		ufshcd_hba_start(hba);
@@ -5176,9 +5290,9 @@ static int ufshcd_hba_execute_hce(struct ufs_hba *hba)
 	/* enable UIC related interrupts */
 	ufshcd_enable_intr(hba, UFSHCD_UIC_MASK);
 
-	ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
+	err = ufshcd_vops_hce_enable_notify(hba, POST_CHANGE);
 
-	return 0;
+	return martini_crypto ? err : 0;
 }
 
 int ufshcd_hba_enable(struct ufs_hba *hba)
@@ -8146,6 +8260,8 @@ static int ufshcd_host_reset_and_restore(struct ufs_hba *hba)
 	 * cleared by h/w
 	 */
 	ufshcd_hba_stop(hba);
+	if (ufshcd_martini_crypto_enabled(hba) && ufshcd_is_hba_active(hba))
+		return -EIO;
 	hba->silence_err_logs = true;
 	ufshcd_complete_requests(hba, true);
 	hba->silence_err_logs = false;
