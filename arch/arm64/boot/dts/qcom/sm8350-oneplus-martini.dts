@@ -56,6 +56,8 @@
 		#size-cells = <0x00>;
 
 		cpu@0 {
+			dynamic-power-coefficient = <0x64>;
+			capacity-dmips-mhz = <0x1c0>;
 			device_type = "cpu";
 			compatible = "arm,cortex-a55";
 			reg = <0x00 0x00>;
@@ -85,6 +87,8 @@
 		};
 
 		cpu@100 {
+			dynamic-power-coefficient = <0x64>;
+			capacity-dmips-mhz = <0x1c0>;
 			device_type = "cpu";
 			compatible = "arm,cortex-a55";
 			reg = <0x00 0x100>;
@@ -107,6 +111,8 @@
 		};
 
 		cpu@200 {
+			dynamic-power-coefficient = <0x64>;
+			capacity-dmips-mhz = <0x1c0>;
 			device_type = "cpu";
 			compatible = "arm,cortex-a55";
 			reg = <0x00 0x200>;
@@ -129,6 +135,8 @@
 		};
 
 		cpu@300 {
+			dynamic-power-coefficient = <0x64>;
+			capacity-dmips-mhz = <0x1c0>;
 			device_type = "cpu";
 			compatible = "arm,cortex-a55";
 			reg = <0x00 0x300>;
@@ -151,6 +159,8 @@
 		};
 
 		cpu@400 {
+			dynamic-power-coefficient = <0x17c>;
+			capacity-dmips-mhz = <0x3d5>;
 			device_type = "cpu";
 			compatible = "arm,cortex-a78";
 			reg = <0x00 0x400>;
@@ -173,6 +183,8 @@
 		};
 
 		cpu@500 {
+			dynamic-power-coefficient = <0x17c>;
+			capacity-dmips-mhz = <0x3d5>;
 			device_type = "cpu";
 			compatible = "arm,cortex-a78";
 			reg = <0x00 0x500>;
@@ -195,6 +207,8 @@
 		};
 
 		cpu@600 {
+			dynamic-power-coefficient = <0x17c>;
+			capacity-dmips-mhz = <0x3d5>;
 			device_type = "cpu";
 			compatible = "arm,cortex-a78";
 			reg = <0x00 0x600>;
@@ -217,6 +231,8 @@
 		};
 
 		cpu@700 {
+			dynamic-power-coefficient = <0x24e>;
+			capacity-dmips-mhz = <0x400>;
 			device_type = "cpu";
 			compatible = "arm,cortex-x1";
 			reg = <0x00 0x700>;
@@ -1060,13 +1076,14 @@
 			};
 
 			serial@890000 {
+				interrupts-extended = <0x01 0x00 0x24a 0x04 0x39 0x47 0x02>;
+				pinctrl-1 = <0x7088>;
 				compatible = "qcom,geni-uart";
 				reg = <0x00 0x890000 0x00 0x4000>;
 				clock-names = "se";
 				clocks = <0x33 0x75>;
-				pinctrl-names = "default";
+				pinctrl-names = "default", "sleep";
 				pinctrl-0 = <0x41>;
-				interrupts = <0x00 0x24a 0x04>;
 				power-domains = <0x36 0x00>;
 				operating-points-v2 = <0x3f>;
 				status = "okay";
@@ -1955,6 +1972,7 @@
 		};
 
 		crypto@1dfa000 {
+			status = "disabled";
 			compatible = "qcom,sm8350-qce", "qcom,sm8150-qce", "qcom,qce";
 			reg = <0x00 0x1dfa000 0x00 0x6000>;
 			dmas = <0x6a 0x04 0x6a 0x05>;
@@ -1970,7 +1988,7 @@
 			iommus = <0x32 0x5c0 0x00 0x32 0x5c2 0x00>;
 			reg = <0x00 0x1e40000 0x00 0x8000 0x00 0x1e50000 0x00 0x4b20 0x00 0x1e04000 0x00 0x23000>;
 			reg-names = "ipa-reg", "ipa-shared", "gsi";
-			interrupts-extended = <0x01 0x00 0x28f 0x01 0x01 0x00 0x1b0 0x04 0x6c 0x00 0x01 0x6c 0x01 0x01>;
+			interrupts-extended = <0x01 0x00 0x28e 0x01 0x01 0x00 0x1b0 0x04 0x6c 0x00 0x01 0x6c 0x01 0x01>;
 			interrupt-names = "ipa", "gsi", "ipa-clock-query", "ipa-setup-ready";
 			clocks = <0x2c 0x0c>;
 			clock-names = "core";
@@ -2027,6 +2045,30 @@
 					qcom,domain = <0x04>;
 					#address-cells = <0x01>;
 					#size-cells = <0x00>;
+
+					service@b {
+						qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+						reg = <0x0b>;
+						compatible = "qcom,q6cvp";
+					};
+
+					service@a {
+						qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+						reg = <0x0a>;
+						compatible = "qcom,q6cvs";
+					};
+
+					service@9 {
+						qcom,protection-domain = "avs/audio", "msm/adsp/audio_pd";
+						reg = <0x09>;
+						compatible = "qcom,q6mvm";
+
+						dais {
+							phandle = <0x7087>;
+							#sound-dai-cells = <0x01>;
+							compatible = "qcom,q6voice-dais";
+						};
+					};
 
 					service@3 {
 						reg = <0x03>;
@@ -3853,6 +3895,15 @@
 			wakeup-parent = <0x70>;
 			phandle = <0x39>;
 
+			bt-uart18-sleep-state {
+				input-enable;
+				bias-pull-up;
+				drive-strength = <0x02>;
+				function = "gpio";
+				pins = "gpio71";
+				phandle = <0x7088>;
+			};
+
 			martini-rf-cable-state {
 				input-enable;
 				bias-pull-up;
@@ -5222,23 +5273,47 @@
 		};
 
 		video-codec@aa00000 {
-			compatible = "qcom,sm8350-iris", "qcom,sm8250-venus";
+			qcom,bus-range-kbps = <0x3e8 0x3e8 0x3e8 0xe4e1c0 0x3e8 0xe4e1c0>;
+			vidc,firmware-name = "vpu20_4v";
+			qcom,reg-presets = <0xb0088 0x00 0x11>;
+			qcom,allowed-clock-rates = <0xe4e1c00 0x14257880 0x15d0b780 0x1a76e700>;
+			qcom,clock-configs = <0x00 0x01 0x01>;
+			compatible = "qcom,msm-vidc", "qcom,lahaina-vidc";
 			reg = <0x00 0xaa00000 0x00 0x100000>;
 			interrupts = <0x00 0xae 0x04>;
 			clocks = <0x33 0xc6 0xae 0x04 0xae 0x01>;
-			clock-names = "iface", "core", "vcodec0_core";
+			clock-names = "gcc_video_axi0", "core_clk", "vcodec_clk";
 			power-domains = <0xae 0x00 0xae 0x02 0x36 0x08 0x36 0x06>;
 			power-domain-names = "venus", "vcodec0", "mx", "mmcx";
 			resets = <0x33 0x23 0xae 0x02>;
-			reset-names = "bus", "core";
-			interconnects = <0x65 0x02 0x03 0x66 0x2e 0x03 0x8f 0x04 0x07 0x64 0x01 0x07>;
-			interconnect-names = "cpu-cfg", "video-mem";
-			operating-points-v2 = <0xaf>;
-			iommus = <0x32 0x2100 0x400>;
+			reset-names = "video_axi_reset", "video_core_reset";
+			interconnects = <0x65 0x02 0x00 0x66 0x2e 0x00 0x8f 0x04 0x00 0x64 0x01 0x00 0x8f 0x04 0x00 0x64 0x01 0x00>;
+			interconnect-names = "venus-cnoc", "venus-ddr", "venus-llcc";
 			memory-region = <0xb0 0xb1>;
 			status = "okay";
 			firmware-name = "qcom/oneplus/martini/vpu20_4v.mbn";
 			phandle = <0x2a>;
+
+			secure_non_pixel_cb {
+				qcom,secure-context-bank;
+				qcom,iommu-vmid = <0x0b>;
+				qcom,iommu-dma-addr-pool = <0x1000000 0x24800000>;
+				virtual-addr-pool = <0x1000000 0x24800000>;
+				buffer-types = <0x480>;
+				iommus = <0x32 0x2104 0x400>;
+				label = "venus_sec_non_pixel";
+				compatible = "qcom,msm-vidc,context-bank";
+			};
+
+			non_secure_cb {
+				qcom,iommu-faults = "non-fatal";
+				qcom,iommu-dma-addr-pool = <0x25800000 0xba800000>;
+				virtual-addr-pool = <0x25800000 0xba800000>;
+				buffer-types = <0xfff>;
+				iommus = <0x32 0x2100 0x400>;
+				label = "venus_ns";
+				compatible = "qcom,msm-vidc,context-bank";
+			};
 
 			opp-table {
 				compatible = "operating-points-v2";
@@ -8413,6 +8488,24 @@
 		pinctrl-names = "default";
 		pinctrl-0 = <0x1be>;
 		phandle = <0x1b5>;
+
+		voicemmode2-dai-link {
+			martini,pcm-id = <0x0f>;
+			link-name = "VoiceMMode2";
+
+			cpu {
+				sound-dai = <0x7087 0x01>;
+			};
+		};
+
+		voicemmode1-dai-link {
+			martini,pcm-id = <0x02>;
+			link-name = "VoiceMMode1";
+
+			cpu {
+				sound-dai = <0x7087 0x00>;
+			};
+		};
 
 		mm1-dai-link {
 			link-name = "MultiMedia1";
