@@ -489,22 +489,22 @@ static void dpu_kms_complete_commit(struct msm_kms *kms, unsigned crtc_mask)
 	for_each_crtc_mask(dpu_kms->dev, crtc, crtc_mask) {
 		struct drm_encoder *encoder;
 
-		dpu_crtc_complete_commit(crtc);
-		if (!crtc->state->active || !crtc->state->plane_mask)
-			continue;
+		if (crtc->state->active && crtc->state->plane_mask) {
+			drm_for_each_encoder_mask(encoder, crtc->dev,
+						  crtc->state->encoder_mask) {
+				int ret;
 
-		drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask) {
-			int ret;
-
-			if (!msm_dsi_martini_frame_pending(encoder))
-				continue;
-
-			ret = dpu_encoder_wait_for_tx_complete(encoder);
-			trace_printk("martini_panel_first_frame crtc=%u ret=%d\n",
-				     crtc->base.id, ret);
-			if (!ret)
-				msm_dsi_martini_frame_done(encoder);
+				ret = dpu_encoder_wait_for_tx_complete(encoder);
+				if (msm_dsi_martini_frame_pending(encoder)) {
+					trace_printk("martini_panel_first_frame crtc=%u ret=%d\n",
+						     crtc->base.id, ret);
+					if (!ret)
+						msm_dsi_martini_frame_done(encoder);
+				}
+			}
 		}
+
+		dpu_crtc_complete_commit(crtc);
 	}
 
 	DPU_ATRACE_END("kms_complete_commit");

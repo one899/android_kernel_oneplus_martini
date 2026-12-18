@@ -24,6 +24,7 @@ static int martini_dpu_add_crtc_caps(struct drm_crtc *crtc, struct dpu_kms *kms)
 	len = scnprintf(data, sizeof(data),
 			"hw_version=%u\nmax_linewidth=%u\nmax_blendstages=%u\n"
 			"qseed_type=qseed3lite\nhas_src_split=%u\n"
+			"has_hdr=1\nhas_hdr_plus=0\n"
 			"max_bandwidth_low=%llu\nmax_bandwidth_high=%llu\n"
 			"min_core_ib=%llu\nmin_llcc_ib=%llu\nmin_dram_ib=%llu\n"
 			"max_mdp_clk=%llu\nmin_prefill_lines=%u\n"

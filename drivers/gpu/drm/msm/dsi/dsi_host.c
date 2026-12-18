@@ -2061,7 +2061,9 @@ int msm_dsi_martini_transfer_lp_group(struct mipi_dsi_host *host,
 		goto unlock;
 
 	for (i = 0; i < count; i++) {
-		if (msgs[i].type != MIPI_DSI_DCS_LONG_WRITE ||
+		if ((msgs[i].type != MIPI_DSI_DCS_LONG_WRITE &&
+		     msgs[i].type != MIPI_DSI_DCS_SHORT_WRITE &&
+		     msgs[i].type != MIPI_DSI_DCS_SHORT_WRITE_PARAM) ||
 		    msgs[i].flags != MIPI_DSI_MSG_USE_LPM ||
 		    !msgs[i].tx_buf || !msgs[i].tx_len || msgs[i].rx_len) {
 			ret = -EINVAL;
