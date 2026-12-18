@@ -260,6 +260,9 @@ struct iris_hfi_device {
 	unsigned int skip_pc_count;
 	struct msm_cvp_capability *sys_init_capabilities;
 	struct iris_hfi_vpu_ops *vpu_ops;
+	/* An IPCC mapping belongs to one firmware boot. */
+	struct device *ipcc_dev;
+	dma_addr_t ipcc_iova;
 };
 
 void cvp_iris_hfi_delete_device(void *device);

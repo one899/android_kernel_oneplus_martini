@@ -559,6 +559,7 @@ int msm_cvp_map_ipcc_regs(u32 *iova)
 	struct cvp_hfi_device *hfi_ops;
 	struct iris_hfi_device *dev = NULL;
 	phys_addr_t paddr;
+	dma_addr_t addr;
 	u32 size;
 
 	core = list_first_entry(&cvp_driver->cores, struct msm_cvp_core, list);
@@ -582,10 +583,15 @@ int msm_cvp_map_ipcc_regs(u32 *iova)
 		dprintk(CVP_ERR, "%s: fail to get context bank\n", __func__);
 		return -EINVAL;
 	}
-	*iova = dma_map_resource(cb->dev, paddr, size, DMA_BIDIRECTIONAL, 0);
-	if (*iova == DMA_MAPPING_ERROR) {
-		dprintk(CVP_WARN, "%s: fail to map IPCC regs\n", __func__);
+	addr = dma_map_resource(cb->dev, paddr, size, DMA_BIDIRECTIONAL, 0);
+	if (dma_mapping_error(cb->dev, addr))
 		return -EFAULT;
+	if (upper_32_bits(addr)) {
+		dma_unmap_resource(cb->dev, addr, size, DMA_BIDIRECTIONAL, 0);
+		return -ERANGE;
 	}
+	dev->ipcc_dev = cb->dev;
+	dev->ipcc_iova = addr;
+	*iova = lower_32_bits(addr);
 	return 0;
 }

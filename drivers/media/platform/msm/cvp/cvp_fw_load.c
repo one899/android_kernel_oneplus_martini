@@ -64,6 +64,7 @@ static int __load_fw_to_memory(struct platform_device *pdev,
 	}
 
 	rc = of_address_to_resource(node, 0, &res);
+	of_node_put(node);
 	if (rc) {
 		dprintk(CVP_ERR,
 			"%s: error %d getting \"memory-region\" resource\n",

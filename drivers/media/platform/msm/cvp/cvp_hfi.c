@@ -1244,6 +1244,13 @@ static int iris_hfi_suspend(void *dev)
 		dprintk(CVP_ERR, "%s invalid device\n", __func__);
 		return -EINVAL;
 	} else if (!device->res->sw_power_collapsible) {
+		/* An idle, stopped EVASS already meets the suspend request. */
+		if (of_machine_is_compatible("oneplus,martini")) {
+			mutex_lock(&device->lock);
+			rc = device->power_enabled ? -ENOTSUPP : 0;
+			mutex_unlock(&device->lock);
+			return rc;
+		}
 		return -ENOTSUPP;
 	}
 
@@ -4371,6 +4378,11 @@ static void __unload_fw(struct iris_hfi_device *device)
 	if (unload_cvp_fw_impl(device)) {
 		pr_err("CVP_FW: shutdown failed, retaining shared queues\n");
 		return;
+	}
+	if (device->ipcc_dev) {
+		dma_unmap_resource(device->ipcc_dev, device->ipcc_iova,
+				   device->res->ipcc_reg_size, DMA_BIDIRECTIONAL, 0);
+		device->ipcc_dev = NULL;
 	}
 	__interface_queues_release(device);
 	/* Keep the existing clock/power votes until collapse is ported. */

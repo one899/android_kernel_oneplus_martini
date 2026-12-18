@@ -4,6 +4,8 @@
  */
 
 #include <linux/dma-direction.h>
+#include <linux/interconnect.h>
+#include <linux/of.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include "msm_cvp_core.h"
@@ -133,6 +135,47 @@ static void __deinit_session_queue(struct msm_cvp_inst *inst)
 	wake_up_all(&inst->session_queue.wq);
 }
 
+/*
+ * Keep the firmware and its command queues resident. Only change the DDR
+ * path at the empty-list boundary. Each active bandwidth update owns an
+ * instance reference, so the final put also waits for those votes to finish.
+ */
+static int cvp_resident_ddr_vote(struct msm_cvp_core *core, bool active)
+{
+	struct bus_set *set = &core->resources.bus_set;
+	unsigned int i;
+
+	lockdep_assert_held(&core->lock);
+	if (core->state != CVP_CORE_INIT_DONE || !list_empty(&core->instances) ||
+	    !core->resources.never_unload_fw ||
+	    !of_machine_is_compatible("oneplus,martini"))
+		return 0;
+
+	for (i = 0; i < set->count; i++) {
+		struct bus_info *bus = &set->bus_tbl[i];
+		u32 bw;
+		int ret;
+
+		if (!bus->name || strcmp(bus->name, "cvp-ddr"))
+			continue;
+		if (IS_ERR_OR_NULL(bus->client))
+			return -ENODEV;
+
+		/* Restore the minimum session vote used by adjust_bw_freqs(). */
+		bw = bus->range[0];
+		if (active)
+			bw = max(bw, bus->range[1] / 100);
+		ret = icc_set_bw(bus->client, bw, 0);
+		if (ret)
+			pr_warn_ratelimited("CVP_POWER: resident DDR vote failed %d\n", ret);
+		else
+			pr_info_ratelimited("CVP_POWER: resident DDR active=%d bw=%u\n",
+					    active, bw);
+		return ret;
+	}
+	return 0;
+}
+
 void *msm_cvp_open(int core_id, int session_type)
 {
 	struct msm_cvp_inst *inst = NULL;
@@ -210,6 +253,11 @@ void *msm_cvp_open(int core_id, int session_type)
 	msm_cvp_session_init(inst);
 
 	mutex_lock(&core->lock);
+	rc = cvp_resident_ddr_vote(core, true);
+	if (rc) {
+		mutex_unlock(&core->lock);
+		goto fail_vote;
+	}
 	list_add_tail(&inst->list, &core->instances);
 	core->ssr_sess_cnt++;
 	mutex_unlock(&core->lock);
@@ -235,7 +283,9 @@ fail_init:
 	__deinit_session_queue(inst);
 	mutex_lock(&core->lock);
 	list_del(&inst->list);
+	cvp_resident_ddr_vote(core, false);
 	mutex_unlock(&core->lock);
+fail_vote:
 	mutex_destroy(&inst->sync_lock);
 	mutex_destroy(&inst->lock);
 
@@ -352,6 +402,7 @@ int msm_cvp_destroy(struct msm_cvp_inst *inst)
 	mutex_lock(&core->lock);
 	/* inst->list lives in core->instances */
 	list_del(&inst->list);
+	cvp_resident_ddr_vote(core, false);
 	mutex_unlock(&core->lock);
 
 	DEINIT_MSM_CVP_LIST(&inst->persistbufs);
