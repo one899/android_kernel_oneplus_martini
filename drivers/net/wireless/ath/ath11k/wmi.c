@@ -8573,6 +8573,11 @@ static void ath11k_wmi_event_wow_wakeup_host(struct ath11k_base *ab, struct sk_b
 
 	ath11k_dbg(ab, ATH11K_DBG_WMI, "event wow wakeup host");
 
+	/* Allow the network stack and userspace to consume the triggering frame. */
+	if (ev.wake_reason == WOW_REASON_PATTERN_MATCH_FOUND &&
+	    of_machine_is_compatible("oneplus,martini"))
+		pm_wakeup_event(ab->dev, 1500);
+
 	complete(&ab->wow.wakeup_completed);
 }
 

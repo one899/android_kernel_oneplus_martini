@@ -5,6 +5,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/of.h>
 
 #include "mac.h"
 
@@ -399,6 +400,37 @@ static int ath11k_vif_wow_set_wakeups(struct ath11k_vif *arvif,
 		break;
 	default:
 		break;
+	}
+
+	/*
+	 * ColorOS asks for magic packets and relies on the vendor WLAN
+	 * driver's default unicast pattern. Match the associated station's
+	 * current address (including a per-network randomized address).
+	 * Keep explicit userspace patterns and their IDs intact.
+	 */
+	if (arvif->vdev_type == WMI_VDEV_TYPE_STA && arvif->is_up &&
+	    !arvif->vif->p2p && wowlan->magic_pkt && !wowlan->n_patterns &&
+	    of_machine_is_compatible("oneplus,martini")) {
+		static const u8 mask[ETH_ALEN] = { [0 ... ETH_ALEN - 1] = 0xff };
+		u32 offset = 0;
+
+		if (ar->wmi->wmi_ab->wlan_resource_config.rx_decap_mode ==
+		    ATH11K_HW_TXRX_NATIVE_WIFI)
+			offset = offsetof(struct ieee80211_hdr_3addr, addr1);
+
+		ret = ath11k_wmi_wow_add_pattern(ar, arvif->vdev_id, 0,
+						 arvif->vif->addr, mask,
+						 ETH_ALEN, offset);
+		if (ret)
+			return ret;
+
+		__set_bit(WOW_PATTERN_MATCH_EVENT, &wow_mask);
+		__set_bit(WOW_GTK_ERR_EVENT, &wow_mask);
+		__set_bit(WOW_DEAUTH_RECVD_EVENT, &wow_mask);
+		__set_bit(WOW_DISASSOC_RECVD_EVENT, &wow_mask);
+		__set_bit(WOW_BMISS_EVENT, &wow_mask);
+		__set_bit(WOW_CSA_IE_EVENT, &wow_mask);
+		dev_info_once(ar->ab->dev, "Martini WoW: station unicast enabled\n");
 	}
 
 	for (i = 0; i < wowlan->n_patterns; i++) {

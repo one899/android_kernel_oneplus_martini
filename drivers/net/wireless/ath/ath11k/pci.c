@@ -4,6 +4,9 @@
  * Copyright (c) Qualcomm Technologies, Inc. and/or its subsidiaries.
  */
 
+#include <linux/gpio/consumer.h>
+#include <linux/irq.h>
+#include <linux/pm_wakeirq.h>
 #include <linux/module.h>
 #include <linux/msi.h>
 #include <linux/pci.h>
@@ -994,6 +997,53 @@ static int ath11k_pci_set_irq_affinity_hint(struct ath11k_pci *ab_pci,
 	return irq_set_affinity_and_hint(ab_pci->pdev->irq, m);
 }
 
+static void ath11k_pci_clear_wake_irq(void *dev)
+{
+	dev_pm_clear_wake_irq(dev);
+}
+
+static int ath11k_pci_setup_wake_irq(struct pci_dev *pdev)
+{
+	struct pci_host_bridge *bridge;
+	struct device *dev = &pdev->dev;
+	struct gpio_desc *wake;
+	int irq, ret;
+
+	if (pdev->device != WCN6855_DEVICE_ID ||
+	    !of_machine_is_compatible("oneplus,martini"))
+		return 0;
+
+	/* The 9RT wires WCN6855 WAKE# to the PCIe0 host's wake-gpios.
+	 * MSI delivery stops during MHI suspend. Attach the dedicated
+	 * interrupt to the endpoint so cfg80211 controls wake policy.
+	 */
+	bridge = pci_find_host_bridge(pdev->bus);
+	if (!bridge || !bridge->dev.parent)
+		return -ENODEV;
+
+	wake = devm_fwnode_gpiod_get(dev, dev_fwnode(bridge->dev.parent),
+				     "wake", GPIOD_IN, "wcn6855-wake");
+	if (IS_ERR(wake))
+		return PTR_ERR(wake);
+
+	irq = gpiod_to_irq(wake);
+	if (irq < 0)
+		return irq;
+
+	ret = irq_set_irq_type(irq, IRQ_TYPE_EDGE_FALLING);
+	if (ret)
+		return ret;
+
+	ret = dev_pm_set_dedicated_wake_irq(dev, irq);
+	if (ret)
+		return ret;
+
+	ret = devm_add_action_or_reset(dev, ath11k_pci_clear_wake_irq, dev);
+	if (!ret)
+		dev_info(dev, "WCN6855 WAKE# on IRQ %d\n", irq);
+	return ret;
+}
+
 static int ath11k_pci_probe(struct pci_dev *pdev,
 			    const struct pci_device_id *pci_dev)
 {
@@ -1002,6 +1052,12 @@ static int ath11k_pci_probe(struct pci_dev *pdev,
 	u32 soc_hw_version_major, soc_hw_version_minor;
 	int ret;
 	u32 sub_version;
+
+	ret = ath11k_pci_setup_wake_irq(pdev);
+	if (ret == -EPROBE_DEFER)
+		return ret;
+	if (ret)
+		dev_warn(&pdev->dev, "WCN6855 WAKE# unavailable: %d\n", ret);
 
 	ab = ath11k_core_alloc(&pdev->dev, sizeof(*ab_pci), ATH11K_BUS_PCI);
 
