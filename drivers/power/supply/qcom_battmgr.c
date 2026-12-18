@@ -1553,7 +1553,7 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 		case 0x67: /* Abnormal PD SuperVOOC adapter. */
 			dev_info(battmgr->dev, "martini_vooc_notify: event=%#x\n",
 				 notification);
-			mod_delayed_work(system_wq, &battmgr->martini_snapshot, 0);
+			mod_delayed_work(system_freezable_wq, &battmgr->martini_snapshot, 0);
 			power_supply_changed(battmgr->bat_psy);
 			power_supply_changed(battmgr->usb_psy);
 			return;
@@ -1577,7 +1577,7 @@ static void qcom_battmgr_notification(struct qcom_battmgr *battmgr,
 		power_supply_changed(battmgr->bat_psy);
 		power_supply_changed(battmgr->usb_psy);
 		if (battmgr->martini)
-			schedule_delayed_work(&battmgr->martini_snapshot, 3 * HZ);
+			queue_delayed_work(system_freezable_wq, &battmgr->martini_snapshot, 3 * HZ);
 		break;
 	case NOTIF_WLS_PROPERTY:
 		power_supply_changed(battmgr->wls_psy);
@@ -2115,7 +2115,7 @@ static void martini_battmgr_snapshot_worker(struct work_struct *work)
 	power_supply_changed(battmgr->usb_psy);
 
 	/* Keep sampling while external power is present. */
-	schedule_delayed_work(&battmgr->martini_snapshot, 30 * HZ);
+	queue_delayed_work(system_freezable_wq, &battmgr->martini_snapshot, 30 * HZ);
 }
 
 static void martini_battmgr_stop_snapshot(void *data)
@@ -2178,7 +2178,7 @@ static void qcom_battmgr_enable_worker(struct work_struct *work)
 	if (ret)
 		dev_err(battmgr->dev, "failed to request power notifications\n");
 	if (battmgr->martini)
-		schedule_delayed_work(&battmgr->martini_snapshot, 3 * HZ);
+		queue_delayed_work(system_freezable_wq, &battmgr->martini_snapshot, 3 * HZ);
 }
 
 static void qcom_battmgr_pdr_notify(void *priv, int state)
