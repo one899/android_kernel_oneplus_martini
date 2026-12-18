@@ -16,6 +16,7 @@
 #include <linux/platform_device.h>
 #include <linux/sort.h>
 #include <linux/of_platform.h>
+#include <linux/remoteproc.h>
 #include <linux/rpmsg.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
@@ -2190,6 +2191,11 @@ static const struct file_operations fastrpc_fops = {
  * ========================================================================= */
 #define MARTINI_FASTRPC_MAX_DOMAINS 8
 static struct fastrpc_channel_ctx *martini_fastrpc_cctx[MARTINI_FASTRPC_MAX_DOMAINS];
+static DEFINE_MUTEX(martini_sdsp_lock);
+static struct fastrpc_channel_ctx *martini_sdsp;
+static bool martini_sdsp_route;
+module_param(martini_sdsp_route, bool, 0600);
+MODULE_PARM_DESC(martini_sdsp_route, "Route new legacy GETINFO requests for domain 2 to SDSP");
 
 struct qti_remote_buf {
 	u64 pv;
@@ -2465,17 +2471,32 @@ static long adsprpc_compat_ioctl(struct file *file, unsigned int cmd,
 		return qti_fastrpc_do_init(fl, &ia.init, ia.attrs, ia.siglen);
 	}
 	case QTI_FASTRPC_IOCTL_GETINFO: {
+		struct fastrpc_channel_ctx *new_cctx = NULL;
 		u32 req_cid = 0, smmu = 1;
+
 		if (copy_from_user(&req_cid, argp, sizeof(req_cid)))
 			return -EFAULT;
-		if (req_cid < MARTINI_FASTRPC_MAX_DOMAINS && martini_fastrpc_cctx[req_cid] &&
-		    fl->cctx != martini_fastrpc_cctx[req_cid]) {
+
+		guard(mutex)(&fl->mutex);
+		if (req_cid == SDSP_DOMAIN_ID && READ_ONCE(martini_sdsp_route)) {
+			/* Pin the SDSP channel before disconnect can remove it. */
+			guard(mutex)(&martini_sdsp_lock);
+			if (!martini_sdsp)
+				return -ENODEV;
+			new_cctx = martini_sdsp;
+			if (new_cctx != fl->cctx)
+				fastrpc_channel_ctx_get(new_cctx);
+		} else if (req_cid < MARTINI_FASTRPC_MAX_DOMAINS) {
+			new_cctx = martini_fastrpc_cctx[req_cid];
+			if (new_cctx && new_cctx != fl->cctx)
+				fastrpc_channel_ctx_get(new_cctx);
+		}
+
+		if (new_cctx && new_cctx != fl->cctx) {
 			struct fastrpc_channel_ctx *old_cctx = fl->cctx;
-			struct fastrpc_channel_ctx *new_cctx = martini_fastrpc_cctx[req_cid];
 			struct fastrpc_session_ctx *new_sctx;
 			unsigned long flags;
 
-			fastrpc_channel_ctx_get(new_cctx);
 			fl->cctx = new_cctx;
 			new_sctx = fastrpc_session_alloc(fl);
 			if (!new_sctx) {
@@ -2493,6 +2514,9 @@ static long adsprpc_compat_ioctl(struct file *file, unsigned int cmd,
 			list_add_tail(&fl->user, &new_cctx->users);
 			spin_unlock_irqrestore(&new_cctx->lock, flags);
 		}
+		if (req_cid == SDSP_DOMAIN_ID)
+			pr_info_ratelimited("martini_sdsp: GETINFO comm=%s domain=%d session=%d\n",
+					    current->comm, fl->cctx->domain_id, fl->client_id);
 		if (copy_to_user(argp, &smmu, sizeof(smmu)))
 			return -EFAULT;
 		return 0;
@@ -2685,16 +2709,56 @@ static void martini_subsys_release(struct device *dev)
 	kfree(container_of(dev, struct martini_subsys_dev, dev));
 }
 
+static DEFINE_MUTEX(martini_slpi_boot_lock);
+
+static struct rproc *martini_get_slpi(void)
+{
+	struct device_node *node;
+	struct rproc *slpi;
+
+	node = of_find_compatible_node(NULL, NULL, "qcom,sm8350-slpi-pas");
+	if (!node)
+		return NULL;
+	slpi = rproc_get_by_phandle(node->phandle);
+	of_node_put(node);
+	return slpi;
+}
+
 static ssize_t martini_boot_slpi_show(struct kobject *kobj,
 				      struct kobj_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "1\n");
+	struct rproc *slpi = martini_get_slpi();
+	bool running;
+
+	if (!slpi)
+		return -ENODEV;
+	running = READ_ONCE(slpi->state) == RPROC_RUNNING;
+	rproc_put(slpi);
+	return sysfs_emit(buf, "%u\n", running);
 }
 
 static ssize_t martini_boot_slpi_store(struct kobject *kobj,
 				       struct kobj_attribute *attr,
 				       const char *buf, size_t count)
 {
+	struct rproc *slpi;
+	int ret = 0;
+
+	if (!sysfs_streq(buf, "1"))
+		return -EINVAL;
+
+	/* Several vendor rc files request the same boot. Take one power vote. */
+	guard(mutex)(&martini_slpi_boot_lock);
+	slpi = martini_get_slpi();
+	if (!slpi)
+		return -ENODEV;
+	if (READ_ONCE(slpi->state) == RPROC_OFFLINE) {
+		ret = rproc_boot(slpi);
+		pr_info("martini_slpi: Android boot request returned %d\n", ret);
+	}
+	rproc_put(slpi);
+	if (ret)
+		return ret;
 	return count;
 }
 
@@ -3007,6 +3071,12 @@ static int fastrpc_rpmsg_probe(struct rpmsg_device *rpdev)
 	if (err)
 		goto err_deregister_fdev;
 
+	/* SDSP becomes routable only after its context banks are populated. */
+	if (domain_id == SDSP_DOMAIN_ID && data->fdevice) {
+		guard(mutex)(&martini_sdsp_lock);
+		martini_sdsp = data;
+	}
+
 	return 0;
 
 err_deregister_fdev:
@@ -3038,6 +3108,12 @@ static void fastrpc_rpmsg_remove(struct rpmsg_device *rpdev)
 	struct fastrpc_buf *buf, *b;
 	struct fastrpc_user *user;
 	unsigned long flags;
+
+	if (cctx->domain_id == SDSP_DOMAIN_ID) {
+		guard(mutex)(&martini_sdsp_lock);
+		if (martini_sdsp == cctx)
+			martini_sdsp = NULL;
+	}
 
 	/* No invocations past this point */
 	spin_lock_irqsave(&cctx->lock, flags);

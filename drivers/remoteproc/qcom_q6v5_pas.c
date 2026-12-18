@@ -741,6 +741,10 @@ static int qcom_pas_probe(struct platform_device *pdev)
 	}
 
 	rproc->auto_boot = desc->auto_boot;
+	/* Martini's init starts SLPI after sensor supplies and persist are ready. */
+	if (of_machine_is_compatible("oneplus,martini") &&
+	    of_device_is_compatible(pdev->dev.of_node, "qcom,sm8350-slpi-pas"))
+		rproc->auto_boot = false;
 	rproc_coredump_set_elf_info(rproc, ELFCLASS32, EM_NONE);
 
 	pas = rproc->priv;
