@@ -9,6 +9,7 @@
 
 #include <linux/clk.h>
 #include <linux/console.h>
+#include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/irq.h>
@@ -244,6 +245,12 @@ static void qcom_geni_serial_set_mctrl(struct uart_port *uport,
 
 	if (!(mctrl & TIOCM_RTS) && !uport->suspended)
 		uart_manual_rfr = UART_MANUAL_RFR_EN | UART_RFR_NOT_READY;
+	if (port->wakeup_irq > 0 && uport->suspended && !(mctrl & TIOCM_RTS)) {
+		/* Stop the peer before cancelling the inbound DMA transfer. */
+		writel(UART_MANUAL_RFR_EN, uport->membase + SE_UART_MANUAL_RFR);
+		udelay(10);
+		uart_manual_rfr = UART_MANUAL_RFR_EN | UART_RFR_NOT_READY;
+	}
 	writel(uart_manual_rfr, uport->membase + SE_UART_MANUAL_RFR);
 }
 
@@ -896,12 +903,11 @@ static void qcom_geni_serial_handle_rx_dma(struct uart_port *uport, bool drop)
 	port->rx_dma_addr = 0;
 
 	rx_in = readl(uport->membase + SE_DMA_RX_LEN_IN);
-	if (!rx_in) {
-		dev_warn(uport->dev, "serial engine reports 0 RX bytes in!\n");
-		return;
-	}
-
-	if (!drop)
+	/* A stale EOT can arrive across suspend. Always rearm RX DMA. */
+	if (!rx_in || rx_in > DMA_RX_BUF_SIZE)
+		dev_warn_ratelimited(uport->dev, "unexpected RX DMA length %u\n",
+				     rx_in);
+	else if (!drop)
 		handle_rx_uart(uport, rx_in);
 
 	ret = geni_se_rx_dma_prep(&port->se, port->rx_buf,
@@ -1124,7 +1130,6 @@ out_unlock:
 static int setup_fifos(struct qcom_geni_serial_port *port)
 {
 	struct uart_port *uport;
-	u32 old_rx_fifo_depth = port->rx_fifo_depth;
 
 	uport = &port->uport;
 	port->tx_fifo_depth = geni_se_get_tx_fifo_depth(&port->se);
@@ -1133,19 +1138,7 @@ static int setup_fifos(struct qcom_geni_serial_port *port)
 	uport->fifosize =
 		(port->tx_fifo_depth * port->tx_fifo_width) / BITS_PER_BYTE;
 
-	if (port->rx_buf && (old_rx_fifo_depth != port->rx_fifo_depth) && port->rx_fifo_depth) {
-		/*
-		 * Use krealloc rather than krealloc_array because rx_buf is
-		 * accessed as 1 byte entries as well as 4 byte entries so it's
-		 * not necessarily an array.
-		 */
-		port->rx_buf = devm_krealloc(uport->dev, port->rx_buf,
-					     port->rx_fifo_depth * sizeof(u32),
-					     GFP_KERNEL);
-		if (!port->rx_buf)
-			return -ENOMEM;
-	}
-
+	/* RX DMA maps DMA_RX_BUF_SIZE irrespective of FIFO depth. */
 	return 0;
 }
 
@@ -1159,6 +1152,9 @@ static void qcom_geni_serial_shutdown(struct uart_port *uport)
 	qcom_geni_serial_stop_rx(uport);
 
 	qcom_geni_serial_cancel_tx_cmd(uport);
+	/* Allow IBS wake requests on the RX pin while GENI is off. */
+	if (uport->suspended && to_dev_port(uport)->wakeup_irq > 0)
+		writel(0, uport->membase + SE_UART_MANUAL_RFR);
 	uart_port_unlock_irq(uport);
 }
 
@@ -1850,6 +1846,8 @@ static int qcom_geni_serial_probe(struct platform_device *pdev)
 		device_init_wakeup(&pdev->dev, true);
 		ret = dev_pm_set_dedicated_wake_irq(&pdev->dev,
 						port->wakeup_irq);
+		if (!ret)
+			dev_info(&pdev->dev, "GENI RX wake IRQ %d\n", port->wakeup_irq);
 		if (ret) {
 			device_init_wakeup(&pdev->dev, false);
 			ida_free(&port_ida, uport->line);
@@ -1873,6 +1871,22 @@ static void qcom_geni_serial_remove(struct platform_device *pdev)
 	uart_remove_one_port(drv, &port->uport);
 }
 
+/* The Bluetooth HAL may finish an IBS exchange as suspend starts. */
+static bool qcom_geni_serial_dma_busy(struct uart_port *uport)
+{
+	struct qcom_geni_serial_port *port = to_dev_port(uport);
+	struct tty_port *tty = &uport->state->port;
+
+	guard(mutex)(&tty->mutex);
+	if (!tty_port_initialized(tty))
+		return false;
+
+	guard(uart_port_lock_irq)(uport);
+	return port->tx_dma_addr || !kfifo_is_empty(&tty->xmit_fifo) ||
+	       qcom_geni_serial_main_active(uport) ||
+	       (readl(uport->membase + SE_DMA_RX_IRQ_STAT) & (RX_DMA_DONE | RX_EOT));
+}
+
 static int qcom_geni_serial_suspend(struct device *dev)
 {
 	struct qcom_geni_serial_port *port = dev_get_drvdata(dev);
@@ -1887,6 +1901,11 @@ static int qcom_geni_serial_suspend(struct device *dev)
 		geni_icc_set_tag(&port->se, QCOM_ICC_TAG_ACTIVE_ONLY);
 		geni_icc_set_bw(&port->se);
 	}
+	if (port->wakeup_irq > 0 && qcom_geni_serial_dma_busy(uport)) {
+		pm_wakeup_event(dev, 100);
+		return -EBUSY;
+	}
+
 	return uart_suspend_port(private_data->drv, uport);
 }
 
