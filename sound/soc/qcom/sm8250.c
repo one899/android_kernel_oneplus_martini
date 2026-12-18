@@ -57,6 +57,8 @@ static void sm8250_snd_exit(struct snd_soc_pcm_runtime *rtd)
 
 }
 
+extern bool q6voice_tx_active;
+
 static unsigned int martini_tx_cdc_dma_tx3_ch = 2;
 static unsigned int martini_tert_mi2s_rx_ch = 2;
 static unsigned int martini_tert_mi2s_rx_fmt = 0; /* 0: S16_LE, 1: S24_LE, 2: S24_3LE, 3: S32_LE */
@@ -92,7 +94,7 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 
 	rate->min = rate->max = 48000;
 	if (cpu_dai->id == TX_CODEC_DMA_TX_3)
-		channels->min = channels->max = martini_tx_cdc_dma_tx3_ch;
+		channels->min = channels->max = q6voice_tx_active ? 1 : martini_tx_cdc_dma_tx3_ch;
 	else
 		channels->min = channels->max = 2;
 	if (cpu_dai->id == TERTIARY_MI2S_RX)
