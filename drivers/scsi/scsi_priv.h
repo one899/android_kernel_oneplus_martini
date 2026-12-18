@@ -110,6 +110,7 @@ extern void scsi_start_queue(struct scsi_device *sdev);
 extern int scsi_mq_setup_tags(struct Scsi_Host *shost);
 extern void scsi_mq_free_tags(struct kref *kref);
 extern void scsi_exit_queue(void);
+void scsi_queue_event_work(struct scsi_device *sdev);
 extern void scsi_evt_thread(struct work_struct *work);
 
 /* scsi_proc.c */

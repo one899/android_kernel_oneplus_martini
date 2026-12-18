@@ -17,6 +17,7 @@
 #include <linux/export.h>
 #include <linux/init.h>
 #include <linux/pci.h>
+#include <linux/property.h>
 #include <linux/delay.h>
 #include <linux/hardirq.h>
 #include <linux/scatterlist.h>
@@ -2610,6 +2611,22 @@ static void scsi_evt_emit(struct scsi_device *sdev, struct scsi_event *evt)
 	kobject_uevent_env(&sdev->sdev_gendev.kobj, KOBJ_CHANGE, envp);
 }
 
+/*
+ * Martini powers down its UFS link on system suspend. The first command
+ * after a reset can report UNIT ATTENTION while the next suspend is in
+ * progress. Delay delivery until thaw so the Health HAL can consume the
+ * uevent. Use the same queue for the sense and event-list producers.
+ */
+void scsi_queue_event_work(struct scsi_device *sdev)
+{
+	struct device *controller = sdev->host->shost_gendev.parent;
+
+	if (controller && device_property_present(controller, "oneplus,martini-hwkm-v1"))
+		queue_work(system_freezable_wq, &sdev->event_work);
+	else
+		schedule_work(&sdev->event_work);
+}
+
 /**
  *	scsi_evt_thread - send a uevent for each scsi event
  *	@work: work struct for scsi_device
@@ -2673,7 +2690,7 @@ void sdev_evt_send(struct scsi_device *sdev, struct scsi_event *evt)
 
 	spin_lock_irqsave(&sdev->list_lock, flags);
 	list_add_tail(&evt->node, &sdev->event_list);
-	schedule_work(&sdev->event_work);
+	scsi_queue_event_work(sdev);
 	spin_unlock_irqrestore(&sdev->list_lock, flags);
 }
 EXPORT_SYMBOL_GPL(sdev_evt_send);

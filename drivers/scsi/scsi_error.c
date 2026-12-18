@@ -527,7 +527,7 @@ static void scsi_report_sense(struct scsi_device *sdev,
 
 	if (evt_type != SDEV_EVT_MAXBITS) {
 		set_bit(evt_type, sdev->pending_events);
-		schedule_work(&sdev->event_work);
+		scsi_queue_event_work(sdev);
 	}
 }
 
