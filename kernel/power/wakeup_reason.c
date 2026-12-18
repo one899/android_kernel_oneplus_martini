@@ -26,6 +26,7 @@
 #include <linux/spinlock.h>
 #include <linux/notifier.h>
 #include <linux/suspend.h>
+#include <linux/timekeeping.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 
@@ -64,10 +65,10 @@ static bool capture_reasons;
 static int wakeup_reason;
 static char non_irq_wake_reason[MAX_SUSPEND_ABORT_LEN];
 
-static ktime_t last_monotime; /* monotonic time before last suspend */
-static ktime_t curr_monotime; /* monotonic time after last suspend */
-static ktime_t last_stime; /* monotonic boottime offset before last suspend */
-static ktime_t curr_stime; /* monotonic boottime offset after last suspend */
+static ktime_t suspend_start;
+static ktime_t suspend_start_offset;
+static ktime_t last_overhead;
+static ktime_t last_sleep;
 
 static void init_node(struct wakeup_irq_node *p, int irq)
 {
@@ -357,25 +358,14 @@ static ssize_t last_resume_reason_show(struct kobject *kobj,
 static ssize_t last_suspend_time_show(struct kobject *kobj,
 			struct kobj_attribute *attr, char *buf)
 {
-	struct timespec64 sleep_time;
-	struct timespec64 total_time;
-	struct timespec64 suspend_resume_time;
+	struct timespec64 sleep_time, suspend_resume_time;
+	unsigned long flags;
 
-	/*
-	 * total_time is calculated from monotonic bootoffsets because
-	 * unlike CLOCK_MONOTONIC it include the time spent in suspend state.
-	 */
-	total_time = ktime_to_timespec64(ktime_sub(curr_stime, last_stime));
-
-	/*
-	 * suspend_resume_time is calculated as monotonic (CLOCK_MONOTONIC)
-	 * time interval before entering suspend and post suspend.
-	 */
-	suspend_resume_time =
-		ktime_to_timespec64(ktime_sub(curr_monotime, last_monotime));
-
-	/* sleep_time = total_time - suspend_resume_time */
-	sleep_time = timespec64_sub(total_time, suspend_resume_time);
+	/* Publish only complete attempts, including those that slept zero ns. */
+	spin_lock_irqsave(&wakeup_reason_lock, flags);
+	suspend_resume_time = ktime_to_timespec64(last_overhead);
+	sleep_time = ktime_to_timespec64(last_sleep);
+	spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 
 	/* Export suspend_resume_time and sleep_time in pair here. */
 	return sprintf(buf, "%llu.%09lu %llu.%09lu\n",
@@ -401,19 +391,28 @@ static struct attribute_group attr_group = {
 static int wakeup_reason_pm_event(struct notifier_block *notifier,
 		unsigned long pm_event, void *unused)
 {
+	ktime_t overhead, sleep;
+	unsigned long flags;
+
 	switch (pm_event) {
 	case PM_SUSPEND_PREPARE:
-		/* monotonic time since boot */
-		last_monotime = ktime_get();
-		/* monotonic time since boot including the time spent in suspend */
-		last_stime = ktime_get_boottime();
+		/*
+		 * Read the accumulated sleep offset directly. Subtracting
+		 * independently sampled BOOTTIME and MONOTONIC intervals
+		 * can give a negative result on an immediate wakeup.
+		 */
+		suspend_start = ktime_get();
+		suspend_start_offset = ktime_mono_to_any(0, TK_OFFS_BOOT);
 		clear_wakeup_reasons();
 		break;
 	case PM_POST_SUSPEND:
-		/* monotonic time since boot */
-		curr_monotime = ktime_get();
-		/* monotonic time since boot including the time spent in suspend */
-		curr_stime = ktime_get_boottime();
+		overhead = ktime_sub(ktime_get(), suspend_start);
+		sleep = ktime_sub(ktime_mono_to_any(0, TK_OFFS_BOOT),
+				  suspend_start_offset);
+		spin_lock_irqsave(&wakeup_reason_lock, flags);
+		last_overhead = overhead;
+		last_sleep = sleep;
+		spin_unlock_irqrestore(&wakeup_reason_lock, flags);
 		print_wakeup_sources();
 		break;
 	default:
