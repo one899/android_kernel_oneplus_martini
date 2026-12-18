@@ -6,6 +6,7 @@
 
 #include <linux/clk-provider.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 
@@ -3437,6 +3438,7 @@ static struct gdsc pcie_0_gdsc = {
 	.gdscr = 0x6b004,
 	.pd = {
 		.name = "pcie_0_gdsc",
+		.flags = GENPD_FLAG_ACTIVE_WAKEUP,
 	},
 	.pwrsts = PWRSTS_OFF_ON,
 };
@@ -3817,6 +3819,9 @@ static int gcc_sm8350_probe(struct platform_device *pdev)
 {
 	struct regmap *regmap;
 	int ret;
+
+	if (of_machine_is_compatible("oneplus,martini"))
+		usb30_prim_gdsc.pd.flags |= GENPD_FLAG_ACTIVE_WAKEUP;
 
 	regmap = qcom_cc_map(pdev, &gcc_sm8350_desc);
 	if (IS_ERR(regmap)) {

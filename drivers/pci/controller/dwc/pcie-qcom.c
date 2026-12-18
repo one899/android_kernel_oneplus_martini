@@ -56,6 +56,10 @@
 #define PARF_Q2A_FLUSH				0x1ac
 #define PARF_LTSSM				0x1b0
 #define PARF_SLV_DBI_ELBI			0x1b4
+#define PARF_INT_ALL_STATUS			0x224
+#define PARF_INT_ALL_CLEAR			0x228
+#define PARF_INT_ALL_MASK			0x22c
+#define PARF_INT_PME				(BIT(16) | BIT(17))
 #define PARF_SID_OFFSET				0x234
 #define PARF_BDF_TRANSLATE_CFG			0x24c
 #define PARF_DBI_BASE_ADDR_V2			0x350
@@ -293,6 +297,10 @@ struct qcom_pcie {
 	struct list_head ports;
 	bool suspended;
 	bool use_pm_opp;
+	int pme_irq;
+	u32 pme_saved_mask;
+	u16 pme_cap;
+	bool pme_armed;
 };
 
 #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
@@ -1808,6 +1816,181 @@ static int qcom_pcie_parse_legacy_binding(struct qcom_pcie *pcie)
 	return 0;
 }
 
+/*
+ * The 9RT vendor boot command line requests pcie_ports=compat. Its WCN6855 sends
+ * in-band PME messages while the link stays up in s2idle. No port
+ * service acknowledges Root Status, so the next request stays pending.
+ * Route the PARF PME indications to the existing global interrupt.
+ */
+static bool qcom_pcie_ack_pme(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+	u32 reg = pcie->pme_cap + PCI_EXP_RTSTA;
+	u32 events = readl(pcie->parf + PARF_INT_ALL_STATUS) & PARF_INT_PME;
+	u32 status = dw_pcie_readl_dbi(pci, reg);
+	bool pending = status & PCI_EXP_RTSTA_PME;
+	int i;
+
+	/* Root Status holds one requester and can queue a second one. */
+	for (i = 0; i < 2 && (status & PCI_EXP_RTSTA_PME); i++) {
+		dw_pcie_writel_dbi(pci, reg, PCI_EXP_RTSTA_PME);
+		status = dw_pcie_readl_dbi(pci, reg);
+	}
+	if (events)
+		writel(events, pcie->parf + PARF_INT_ALL_CLEAR);
+	return pending || events;
+}
+
+static irqreturn_t qcom_pcie_pme_irq(int irq, void *data)
+{
+	struct qcom_pcie *pcie = data;
+
+	if (!qcom_pcie_ack_pme(pcie))
+		return IRQ_NONE;
+
+	pm_wakeup_event(pcie->pci->dev, 1500);
+	return IRQ_HANDLED;
+}
+
+static int qcom_pcie_setup_pme(struct platform_device *pdev, struct qcom_pcie *pcie)
+{
+	struct device *dev = &pdev->dev;
+	int irq, ret;
+
+	if (!pcie_ports_disabled || !of_machine_is_compatible("oneplus,martini") ||
+	    !of_device_is_compatible(dev->of_node, "qcom,pcie-sm8350") ||
+	    !of_property_present(dev->of_node, "wake-gpios") ||
+	    pci_domain_nr(pcie->pci->pp.bridge->bus) != 0)
+		return 0;
+
+	pcie->pme_cap = dw_pcie_find_capability(pcie->pci, PCI_CAP_ID_EXP);
+	if (!pcie->pme_cap)
+		return -ENODEV;
+	irq = platform_get_irq_byname(pdev, "global");
+	if (irq < 0)
+		return irq;
+	ret = devm_request_irq(dev, irq, qcom_pcie_pme_irq, IRQF_NO_AUTOEN,
+			       "martini-pcie-pme", pcie);
+	if (ret)
+		return ret;
+	ret = devm_device_init_wakeup(dev);
+	if (ret)
+		return ret;
+	pcie->pme_irq = irq;
+	dev_info(dev, "Martini PCIe: in-band PME on IRQ %d\n", irq);
+	return 0;
+}
+
+static int qcom_pcie_pme_suspend(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+	u32 reg, mask;
+	u16 ctrl;
+	int ret;
+
+	if (!pcie || !pcie->pme_irq || pm_suspend_target_state != PM_SUSPEND_TO_IDLE ||
+	    !device_may_wakeup(dev) || !dw_pcie_link_up(pcie->pci))
+		return 0;
+
+	reg = pcie->pme_cap + PCI_EXP_RTCTL;
+	ctrl = dw_pcie_readw_dbi(pcie->pci, reg);
+	mask = readl(pcie->parf + PARF_INT_ALL_MASK);
+	/* Never take over an IRQ configured by a native port service. */
+	if ((ctrl & PCI_EXP_RTCTL_PMEIE) || (mask & PARF_INT_PME))
+		return 0;
+
+	ret = enable_irq_wake(pcie->pme_irq);
+	if (ret)
+		return ret;
+
+	/* The boot firmware leaves unrelated PARF events unmasked.
+	 * Save that routing and only deliver PME while our IRQ is active.
+	 */
+	pcie->pme_saved_mask = mask;
+	writel(0, pcie->parf + PARF_INT_ALL_MASK);
+	qcom_pcie_ack_pme(pcie);
+	readl(pcie->parf + PARF_INT_ALL_MASK);
+	pcie->pme_armed = true;
+	enable_irq(pcie->pme_irq);
+	return 0;
+}
+
+/*
+ * WCN6855 hw1.1 signals a PME on entry to D3hot even without traffic.
+ * The PCI core has configured the link and enabled PME by the time the
+ * host's noirq callback runs. Clear this first latched request while
+ * the controller is clocked, then route subsequent packets to the GIC.
+ */
+static void qcom_pcie_arm_wlan_pme(struct qcom_pcie *pcie)
+{
+	struct dw_pcie *pci = pcie->pci;
+	struct pci_bus *root = pci->pp.bridge->bus;
+	struct pci_dev *port, *ep;
+	u32 reg = pcie->pme_cap + PCI_EXP_RTCTL;
+	u16 ctrl, pmcsr, after;
+	int ret;
+
+	if (!pcie->pme_armed)
+		return;
+
+	port = pci_get_slot(root, PCI_DEVFN(0, 0));
+	if (!port || !port->subordinate)
+		goto put_port;
+
+	ep = pci_get_slot(port->subordinate, PCI_DEVFN(0, 0));
+	if (!ep || ep->vendor != PCI_VENDOR_ID_QCOM || ep->device != 0x1103 ||
+	    ep->current_state != PCI_D3hot || !ep->wakeup_prepared ||
+	    !ep->pm_cap || !device_may_wakeup(&ep->dev))
+		goto put_ep;
+
+	ret = pci_read_config_word(ep, ep->pm_cap + PCI_PM_CTRL, &pmcsr);
+	if (ret || pmcsr == 0xffff || !(pmcsr & PCI_PM_CTRL_PME_ENABLE))
+		goto put_ep;
+
+	if (pmcsr & PCI_PM_CTRL_PME_STATUS) {
+		ret = pci_write_config_word(ep, ep->pm_cap + PCI_PM_CTRL, pmcsr);
+		if (ret)
+			goto put_ep;
+	}
+	qcom_pcie_ack_pme(pcie);
+	ctrl = dw_pcie_readw_dbi(pci, reg);
+	dw_pcie_writew_dbi(pci, reg, ctrl | PCI_EXP_RTCTL_PMEIE);
+	writel(PARF_INT_PME, pcie->parf + PARF_INT_ALL_MASK);
+	readl(pcie->parf + PARF_INT_ALL_MASK);
+	ret = pci_read_config_word(ep, ep->pm_cap + PCI_PM_CTRL, &after);
+	if (!ret && after != 0xffff && (after & PCI_PM_CTRL_PME_STATUS))
+		pm_wakeup_event(&ep->dev, 1500);
+
+	dev_info_once(pci->dev, "Martini PCIe: PME after D3hot %#x -> %#x\n",
+		      pmcsr, ret ? 0xffff : after);
+put_ep:
+	pci_dev_put(ep);
+put_port:
+	pci_dev_put(port);
+}
+
+static int qcom_pcie_pme_resume(struct device *dev)
+{
+	struct qcom_pcie *pcie = dev_get_drvdata(dev);
+	u32 reg;
+	u16 ctrl;
+
+	if (!pcie || !pcie->pme_armed)
+		return 0;
+
+	disable_irq(pcie->pme_irq);
+	disable_irq_wake(pcie->pme_irq);
+	pcie->pme_armed = false;
+	writel(0, pcie->parf + PARF_INT_ALL_MASK);
+	reg = pcie->pme_cap + PCI_EXP_RTCTL;
+	ctrl = dw_pcie_readw_dbi(pcie->pci, reg);
+	dw_pcie_writew_dbi(pcie->pci, reg, ctrl & ~PCI_EXP_RTCTL_PMEIE);
+	if (qcom_pcie_ack_pme(pcie))
+		pm_wakeup_event(dev, 1500);
+	writel(pcie->pme_saved_mask, pcie->parf + PARF_INT_ALL_MASK);
+	return 0;
+}
+
 static int qcom_pcie_probe(struct platform_device *pdev)
 {
 	const struct qcom_pcie_cfg *pcie_cfg;
@@ -1976,6 +2159,10 @@ static int qcom_pcie_probe(struct platform_device *pdev)
 		goto err_phy_exit;
 	}
 
+	ret = qcom_pcie_setup_pme(pdev, pcie);
+	if (ret)
+		dev_warn(dev, "Cannot configure PCIe PME wake: %d\n", ret);
+
 	qcom_pcie_icc_opp_update(pcie);
 
 	if (pcie->mhi)
@@ -2036,6 +2223,9 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	if (!dw_pcie_link_up(pcie->pci)) {
 		qcom_pcie_host_deinit(&pcie->pci->pp);
 		pcie->suspended = true;
+	} else {
+		device_set_wakeup_path(dev);
+		qcom_pcie_arm_wlan_pme(pcie);
 	}
 
 	/*
@@ -2129,6 +2319,8 @@ DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1000, qcom_fixup_class);
 DECLARE_PCI_FIXUP_EARLY(PCI_VENDOR_ID_QCOM, 0x1001, qcom_fixup_class);
 
 static const struct dev_pm_ops qcom_pcie_pm_ops = {
+	.suspend = qcom_pcie_pme_suspend,
+	.resume = qcom_pcie_pme_resume,
 	NOIRQ_SYSTEM_SLEEP_PM_OPS(qcom_pcie_suspend_noirq, qcom_pcie_resume_noirq)
 };
 
