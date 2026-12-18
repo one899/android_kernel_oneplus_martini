@@ -64,14 +64,27 @@ static int arm_smmu_cvp_prepare_tables(struct arm_smmu_domain *domain,
 	struct gen_pool *pool;
 	void *pages;
 	u64 source = BIT_ULL(QCOM_SCM_VMID_HLOS);
+	bool vidc = of_device_is_compatible(dev->of_node, "qcom,msm-vidc,context-bank");
 	u32 vmid;
 	int ret;
 
-	if (!of_device_is_compatible(dev->of_node, "qcom,msm-cvp,context-bank") ||
-	    of_property_read_u32(dev->of_node, "qcom,iommu-vmid", &vmid))
-		return 0;
-	if (vmid != QCOM_SCM_VMID_CP_NON_PIXEL && vmid != QCOM_SCM_VMID_CP_PIXEL)
-		return -EINVAL;
+	/*
+	 * Even non-secure encodes use a protected non-pixel persist buffer.
+	 * Its SMMU walker also needs read access to this bank's tables.
+	 */
+	if (vidc) {
+		if (!of_property_read_bool(dev->of_node, "qcom,secure-context-bank"))
+			return 0;
+		if (of_property_read_u32(dev->of_node, "qcom,iommu-vmid", &vmid) ||
+		    vmid != QCOM_SCM_VMID_CP_NON_PIXEL)
+			return -EINVAL;
+	} else {
+		if (!of_device_is_compatible(dev->of_node, "qcom,msm-cvp,context-bank") ||
+		    of_property_read_u32(dev->of_node, "qcom,iommu-vmid", &vmid))
+			return 0;
+		if (vmid != QCOM_SCM_VMID_CP_NON_PIXEL && vmid != QCOM_SCM_VMID_CP_PIXEL)
+			return -EINVAL;
+	}
 	pool = gen_pool_create(PAGE_SHIFT, dev_to_node(dev));
 	if (!pool)
 		return -ENOMEM;
@@ -88,7 +101,10 @@ static int arm_smmu_cvp_prepare_tables(struct arm_smmu_domain *domain,
 	targets[1].vmid = vmid;
 	ret = qcom_scm_assign_mem(virt_to_phys(pages), CVP_TABLE_POOL_SIZE,
 		&source, targets, ARRAY_SIZE(targets));
-	dev_info(dev, "CVP_PGTABLE: vmid=%u share rc=%d\n", vmid, ret);
+	if (vidc)
+		dev_info(dev, "VIDC_PGTABLE: vmid=%u share rc=%d\n", vmid, ret);
+	else
+		dev_info(dev, "CVP_PGTABLE: vmid=%u share rc=%d\n", vmid, ret);
 	if (ret)
 		goto fail;
 	domain->cvp_table_pool = pool;

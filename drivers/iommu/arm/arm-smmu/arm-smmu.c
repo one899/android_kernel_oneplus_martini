@@ -861,7 +861,9 @@ static int arm_smmu_init_domain_context(struct arm_smmu_domain *smmu_domain,
 		}
 	}
 	if (of_device_is_compatible(dev->of_node, "qcom,msm-cvp,context-bank") ||
-	    of_device_is_compatible(dev->of_node, "qcom,msm-vidc,context-bank")) {
+	    of_device_is_compatible(dev->of_node, "qcom,msm-vidc,context-bank") ||
+	    of_device_is_compatible(dev->of_node, "qcom,msm-cam-smmu-cb") ||
+	    of_device_is_compatible(dev->of_node, "qcom,qsmmu-cam-cb")) {
 		u32 range[2];
 
 		if (!of_property_read_u32_array(dev->of_node,
@@ -1645,6 +1647,22 @@ static void arm_smmu_get_resv_regions(struct device *dev,
 		return;
 
 	list_add_tail(&region->list, head);
+
+	/* The ICP firmware uses this hole outside its ordinary DMA buffers. */
+	if (of_device_is_compatible(dev->of_node, "qcom,msm-cam-smmu-cb") ||
+	    of_device_is_compatible(dev->of_node, "qcom,qsmmu-cam-cb")) {
+		u32 discard[2];
+
+		if (!of_property_read_u32_array(dev->of_node,
+				"iova-region-discard", discard, 2) && discard[1]) {
+			region = iommu_alloc_resv_region(discard[0], discard[1],
+					0, IOMMU_RESV_RESERVED, GFP_KERNEL);
+			if (region)
+				list_add_tail(&region->list, head);
+			else
+				dev_err(dev, "failed to reserve camera discard IOVA\n");
+		}
+	}
 
 	iommu_dma_get_resv_regions(dev, head);
 }
