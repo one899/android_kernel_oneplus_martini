@@ -16,6 +16,7 @@
 #include <linux/spinlock.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/suspend.h>
 #include <linux/interrupt.h>
 #include <linux/ioport.h>
 #include <linux/io.h>
@@ -2724,6 +2725,29 @@ int dwc3_pm_suspend(struct dwc3 *dwc)
 	struct device *dev = dwc->dev;
 	int		ret;
 
+	/*
+	 * The ordinary gadget suspend path soft-disconnects and powers
+	 * down the controller. Keep a configured HS link intact in s2idle.
+	 * Its parent retains the PHY clocks and the primary USB domain.
+	 * In all other states use the normal suspend path.
+	 */
+	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+	    dwc->current_dr_role == DWC3_GCTL_PRTCAP_DEVICE &&
+	    device_may_wakeup(dev) && !pm_runtime_suspended(dev) &&
+	    of_machine_is_compatible("oneplus,martini") &&
+	    of_device_is_compatible(dev->parent->of_node, "qcom,sm8350-dwc3") &&
+	    dwc->gadget_driver && dwc->gadget && dwc->connected &&
+	    dwc->pullups_connected && dwc->gadget->speed == USB_SPEED_HIGH &&
+	    READ_ONCE(dwc->gadget->state) == USB_STATE_CONFIGURED) {
+		ret = enable_irq_wake(dwc->irq_gadget);
+		if (!ret) {
+			dwc->martini_link_retained = true;
+			dev_info_once(dev, "Martini USB: retaining configured HS link in s2idle\n");
+			return 0;
+		}
+		dev_warn_ratelimited(dev, "cannot arm gadget wake IRQ: %d\n", ret);
+	}
+
 	ret = dwc3_suspend_common(dwc, PMSG_SUSPEND);
 	if (ret)
 		return ret;
@@ -2738,6 +2762,12 @@ int dwc3_pm_resume(struct dwc3 *dwc)
 {
 	struct device *dev = dwc->dev;
 	int		ret = 0;
+
+	if (dwc->martini_link_retained) {
+		disable_irq_wake(dwc->irq_gadget);
+		dwc->martini_link_retained = false;
+		return 0;
+	}
 
 	pinctrl_pm_select_default_state(dev);
 

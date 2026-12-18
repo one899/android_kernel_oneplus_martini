@@ -50,7 +50,8 @@
 #define MAX_ALT_SETTINGS	2		  /* Allow up to 2 alt settings to be set. */
 
 #define DMABUF_ENQUEUE_TIMEOUT_MS 5000
-#define MARTINI_ADB_IDLE_GRACE_MS 30000
+/* DWC3 wakes configured links. Extend only for the current transfer burst. */
+#define MARTINI_ADB_IDLE_GRACE_MS 2500
 
 MODULE_IMPORT_NS("DMA_BUF");
 

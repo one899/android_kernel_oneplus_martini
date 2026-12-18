@@ -6,6 +6,7 @@
 #define _ANDROID_USB_CONFIGFS_UEVENT_H
 
 #ifdef CONFIG_ANDROID_USB_CONFIGFS_UEVENT
+#include <linux/android_kabi.h>
 #include <linux/device.h>
 #include <linux/workqueue.h>
 #include <linux/mutex.h>
@@ -16,6 +17,7 @@ struct android_uevent_opts {
 	bool connected;
 	bool configured;
 	bool sw_connected;
+	ANDROID_KABI_IGNORE(1, bool disconnect_pending);
 	struct work_struct work;
 	struct ida function_ida;
 };

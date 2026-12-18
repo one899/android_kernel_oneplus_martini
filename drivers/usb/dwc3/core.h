@@ -1189,6 +1189,7 @@ struct dwc3_glue_ops {
  * @gsbuscfg0_reqinfo: store GSBUSCFG0.DATRDREQINFO, DESRDREQINFO,
  *		       DATWRREQINFO, and DESWRREQINFO value passed from
  *		       glue driver.
+ * @martini_link_retained: gadget wake IRQ armed for a retained USB2 link.
  * @wakeup_pending_funcs: Indicates whether any interface has requested for
  *			 function wakeup in bitmap format where bit position
  *			 represents interface_id.
@@ -1430,7 +1431,7 @@ struct dwc3 {
 	u32			gsbuscfg0_reqinfo;
 	u32			wakeup_pending_funcs;
 
-	ANDROID_KABI_RESERVE(1);
+	ANDROID_KABI_USE(1, bool martini_link_retained);
 	ANDROID_KABI_RESERVE(2);
 	ANDROID_KABI_RESERVE(3);
 	ANDROID_KABI_RESERVE(4);

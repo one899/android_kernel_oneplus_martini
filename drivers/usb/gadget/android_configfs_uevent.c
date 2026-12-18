@@ -7,9 +7,11 @@
 #include <linux/device/class.h>
 #include <linux/err.h>
 #include <linux/kdev_t.h>
+#include <linux/of.h>
 #include <linux/spinlock.h>
 
 static struct android_uevent_opts *android_opts;
+static struct workqueue_struct *android_wq __ro_after_init;
 
 static DEFINE_SPINLOCK(opts_lock);
 static DEFINE_IDA(android_ida);
@@ -50,12 +52,22 @@ static void android_work(struct work_struct *data)
 	/*
 	 * Cache the dev pointer in the locked area incase it gets cleared by
 	 * android_device_destroy() after we release the lock. The call to
-	 * flush_work in the cleanup path ensures we finish our work prior to
+	 * cancel_work_sync in the cleanup path waits for us to finish before
 	 * destroying the dev which we have cached the pointer to. Ideally,
 	 * this would be handled differently (using reference counting), but
 	 * for now this should work.
 	 */
 	dev = opts->dev;
+
+	if (opts->disconnect_pending) {
+		opts->disconnect_pending = false;
+		opts->sw_connected = false;
+		disconnected = true;
+		/* A new enumeration may have finished before thaw. */
+		if (opts->connected)
+			queue_work(android_wq, &opts->work);
+		goto unlock;
+	}
 
 	if (opts->connected != opts->sw_connected) {
 		if (opts->connected)
@@ -67,6 +79,7 @@ static void android_work(struct work_struct *data)
 	if (opts->configured)
 		configured = true;
 
+unlock:
 	spin_unlock_irqrestore(&opts_lock, flags);
 
 	/*
@@ -149,6 +162,15 @@ static struct class android_usb_class = {
 
 int android_class_create(void)
 {
+	/*
+	 * On Martini, DWC3 disconnects the gadget during system suspend.
+	 * Sending USB_STATE while userspace is frozen wakes an EPOLLWAKEUP
+	 * listener and aborts suspend. Keep both state changes on one queue
+	 * so the worker reports the current state after thaw.
+	 */
+	android_wq = of_machine_is_compatible("oneplus,martini") ?
+		     system_freezable_wq : system_percpu_wq;
+
 	return class_register(&android_usb_class);
 }
 
@@ -199,7 +221,7 @@ void android_device_destroy(struct android_uevent_opts *opts)
 	 * This scheme is used to safely cleanup any remaining work. Once
 	 * opts->dev is set to NULL, any newly scheduled work will return
 	 * after getting the lock and checking for NULL. Any currently
-	 * running work finishes with the flush_work (the worker caches
+	 * running work finishes with cancel_work_sync (the worker caches
 	 * opts->dev so it can continue), before we free the device.
 	 *
 	 * Ideally, this cleanup would be handled via reference counting, but
@@ -212,7 +234,7 @@ void android_device_destroy(struct android_uevent_opts *opts)
 	opts->dev = NULL;
 	spin_unlock_irqrestore(&opts_lock, flags);
 
-	flush_work(&opts->work);
+	cancel_work_sync(&opts->work);
 
 	spin_lock_irqsave(&opts_lock, flags);
 	if (opts->device_id >= 0)
@@ -232,8 +254,12 @@ static void __android_set_connected(struct android_uevent_opts *opts,
 	spin_lock_irqsave(&opts_lock, flags);
 	// Don't send the uevent if connected state is not changed
 	if (opts->dev && opts->connected != connected) {
+		if (android_wq == system_freezable_wq && !connected) {
+			opts->disconnect_pending = opts->sw_connected;
+			opts->configured = false;
+		}
 		opts->connected = connected;
-		schedule_work(&opts->work);
+		queue_work(android_wq, &opts->work);
 	}
 	spin_unlock_irqrestore(&opts_lock, flags);
 }
@@ -247,7 +273,7 @@ static void __android_set_configured(struct android_uevent_opts *opts,
 	// Don't send the uevent if configure state is not changed
 	if (opts->dev && opts->configured != configured) {
 		opts->configured = configured;
-		schedule_work(&opts->work);
+		queue_work(android_wq, &opts->work);
 	}
 	spin_unlock_irqrestore(&opts_lock, flags);
 }

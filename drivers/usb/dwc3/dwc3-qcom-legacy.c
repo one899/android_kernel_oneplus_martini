@@ -471,11 +471,6 @@ static int dwc3_qcom_suspend(struct dwc3_qcom *qcom, bool wakeup)
 		for (i = 0; i < qcom->num_ports; i++)
 			qcom->ports[i].usb2_speed = dwc3_qcom_read_usb2_speed(qcom, i);
 		dwc3_qcom_enable_interrupts(qcom);
-	} else if (of_machine_is_compatible("oneplus,martini") && wakeup) {
-		/* An unplugged peripheral needs both line edges for reconnect. */
-		for (i = 0; i < qcom->num_ports; i++)
-			qcom->ports[i].usb2_speed = USB_SPEED_UNKNOWN;
-		dwc3_qcom_enable_interrupts(qcom);
 	}
 
 	qcom->is_suspended = true;
@@ -491,8 +486,7 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 	if (!qcom->is_suspended)
 		return 0;
 
-	if (wakeup && (dwc3_qcom_is_host(qcom) ||
-		       of_machine_is_compatible("oneplus,martini")))
+	if (wakeup && dwc3_qcom_is_host(qcom))
 		dwc3_qcom_disable_interrupts(qcom);
 
 	for (i = 0; i < qcom->num_clocks; i++) {
@@ -544,7 +538,7 @@ static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
 	struct dwc3_qcom *qcom = data;
 	struct dwc3	*dwc = platform_get_drvdata(qcom->dwc3);
 
-	if (of_machine_is_compatible("oneplus,martini")) {
+	if (of_machine_is_compatible("oneplus,martini") && dwc3_qcom_is_host(qcom)) {
 		dev_info_ratelimited(qcom->dev, "Martini USB: PHY wake IRQ %d\n", irq);
 		pm_wakeup_event(qcom->dev, 1000);
 	}
@@ -941,6 +935,18 @@ static int __maybe_unused dwc3_qcom_pm_suspend(struct device *dev)
 	struct dwc3_qcom *qcom = dev_get_drvdata(dev);
 	bool wakeup = device_may_wakeup(dev);
 	int ret;
+
+	if (of_machine_is_compatible("oneplus,martini") &&
+	    !dwc3_qcom_is_host(qcom)) {
+		struct dwc3 *dwc = platform_get_drvdata(qcom->dwc3);
+
+		if (dwc && dwc->martini_link_retained) {
+			device_set_wakeup_path(dev);
+			return 0;
+		}
+		/* No configured gadget. Type-C or PHY wake is out of band. */
+		device_set_out_band_wakeup(dev);
+	}
 
 	ret = dwc3_qcom_suspend(qcom, wakeup);
 	if (ret)
