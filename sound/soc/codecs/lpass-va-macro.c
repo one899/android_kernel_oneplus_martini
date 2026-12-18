@@ -230,6 +230,7 @@ struct va_macro {
 	struct clk *npl;
 	struct clk *macro;
 	struct clk *dcodec;
+	bool runtime_votes;
 	struct clk *fsgen;
 	struct clk_hw hw;
 	struct lpass_macro *pds;
@@ -1901,7 +1902,8 @@ static int fsgen_gate_is_enabled(struct clk_hw *hw)
 	struct va_macro *va = to_va_macro(hw);
 	int val;
 
-	regmap_read(va->regmap, CDC_VA_TOP_CSR_TOP_CFG0, &val);
+	if (regmap_read(va->regmap, CDC_VA_TOP_CSR_TOP_CFG0, &val))
+		return 0;
 
 	return  !!(val & CDC_VA_FS_BROADCAST_EN);
 }
@@ -2067,6 +2069,8 @@ static int va_macro_disable_clocks(struct device *dev)
 		clk_disable_unprepare(va->npl);
 
 	clk_disable_unprepare(va->mclk);
+	if (va->runtime_votes)
+		lpass_macro_unvote(va->macro, va->dcodec);
 
 	return 0;
 }
@@ -2096,8 +2100,8 @@ static void va_macro_cleanup(void *data)
 		va_macro_disable_clocks(dev);
 	pm_runtime_set_suspended(dev);
 
-	clk_disable_unprepare(va->dcodec);
-	clk_disable_unprepare(va->macro);
+	if (!va->runtime_votes)
+		lpass_macro_unvote(va->macro, va->dcodec);
 	lpass_macro_pds_exit(va->pds);
 }
 
@@ -2181,13 +2185,10 @@ static int va_macro_probe(struct platform_device *pdev)
 			goto err;
 	}
 
-	ret = clk_prepare_enable(va->macro);
+	va->runtime_votes = va->bolero2 && of_machine_is_compatible("oneplus,martini");
+	ret = lpass_macro_vote(va->macro, va->dcodec);
 	if (ret)
 		goto err;
-
-	ret = clk_prepare_enable(va->dcodec);
-	if (ret)
-		goto err_dcodec;
 
 	ret = clk_prepare_enable(va->mclk);
 	if (ret)
@@ -2280,9 +2281,7 @@ err_clkout:
 err_npl:
 	clk_disable_unprepare(va->mclk);
 err_mclk:
-	clk_disable_unprepare(va->dcodec);
-err_dcodec:
-	clk_disable_unprepare(va->macro);
+	lpass_macro_unvote(va->macro, va->dcodec);
 err:
 	lpass_macro_pds_exit(va->pds);
 
@@ -2294,18 +2293,23 @@ static int va_macro_runtime_resume(struct device *dev)
 	struct va_macro *va = dev_get_drvdata(dev);
 	int ret;
 
+	if (va->runtime_votes) {
+		ret = lpass_macro_vote(va->macro, va->dcodec);
+		if (ret)
+			return ret;
+	}
+
 	ret = clk_prepare_enable(va->mclk);
 	if (ret) {
 		dev_err(va->dev, "unable to prepare mclk\n");
-		return ret;
+		goto err_mclk;
 	}
 
 	if (va->has_npl_clk) {
 		ret = clk_prepare_enable(va->npl);
 		if (ret) {
-			clk_disable_unprepare(va->mclk);
 			dev_err(va->dev, "unable to prepare npl\n");
-			return ret;
+			goto err_npl;
 		}
 	}
 
@@ -2315,13 +2319,18 @@ static int va_macro_runtime_resume(struct device *dev)
 		regcache_cache_only(va->regmap, true);
 		if (va->has_npl_clk)
 			clk_disable_unprepare(va->npl);
-		clk_disable_unprepare(va->mclk);
-		return ret;
+		goto err_npl;
 	}
 
 	return 0;
-}
 
+err_npl:
+	clk_disable_unprepare(va->mclk);
+err_mclk:
+	if (va->runtime_votes)
+		lpass_macro_unvote(va->macro, va->dcodec);
+	return ret;
+}
 
 static const struct dev_pm_ops va_macro_pm_ops = {
 	RUNTIME_PM_OPS(va_macro_runtime_suspend, va_macro_runtime_resume, NULL)

@@ -669,7 +669,13 @@ static irqreturn_t qcom_swrm_irq_handler(int irq, void *dev_id)
 	u32 i;
 	int devnum;
 	int ret = IRQ_HANDLED;
-	clk_prepare_enable(ctrl->hclk);
+	int err;
+
+	err = clk_prepare_enable(ctrl->hclk);
+	if (err) {
+		dev_err_ratelimited(ctrl->dev, "IRQ clock failed: %d\n", err);
+		return IRQ_HANDLED;
+	}
 
 	ctrl->reg_read(ctrl, ctrl->reg_layout[SWRM_REG_INTERRUPT_STATUS],
 		       &intr_sts);
@@ -1274,7 +1280,7 @@ static int qcom_swrm_startup(struct snd_pcm_substream *substream,
 	int ret;
 
 	ret = pm_runtime_get_sync(ctrl->dev);
-	if (ret < 0 && ret != -EACCES) {
+	if (ret < 0 && (ret != -EACCES || pm_runtime_status_suspended(ctrl->dev))) {
 		dev_err_ratelimited(ctrl->dev,
 				    "pm_runtime_get_sync failed in %s, ret %d\n",
 				    __func__, ret);
@@ -1461,7 +1467,7 @@ static int swrm_reg_show(struct seq_file *s_file, void *data)
 	int reg, reg_val, ret;
 
 	ret = pm_runtime_get_sync(ctrl->dev);
-	if (ret < 0 && ret != -EACCES) {
+	if (ret < 0 && (ret != -EACCES || pm_runtime_status_suspended(ctrl->dev))) {
 		dev_err_ratelimited(ctrl->dev,
 				    "pm_runtime_get_sync failed in %s, ret %d\n",
 				    __func__, ret);
@@ -1540,7 +1546,9 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 		goto err_init;
 	}
 
-	clk_prepare_enable(ctrl->hclk);
+	ret = clk_prepare_enable(ctrl->hclk);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot enable iface clock\n");
 
 	ctrl->dev = dev;
 	dev_set_drvdata(&pdev->dev, ctrl);
@@ -1594,7 +1602,7 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 						"swr_wake_irq", ctrl);
 		if (ret) {
 			dev_err(dev, "Failed to request soundwire wake irq\n");
-			goto err_init;
+			goto err_clk;
 		}
 	}
 
@@ -1656,14 +1664,20 @@ static void qcom_swrm_remove(struct platform_device *pdev)
 static int __maybe_unused swrm_runtime_resume(struct device *dev)
 {
 	struct qcom_swrm_ctrl *ctrl = dev_get_drvdata(dev);
+	bool masked = false;
 	int ret;
 
-	if (ctrl->wake_irq > 0) {
-		if (!irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq)))
-			disable_irq_nosync(ctrl->wake_irq);
+	if (ctrl->wake_irq > 0 && !irqd_irq_disabled(irq_get_irq_data(ctrl->wake_irq))) {
+		disable_irq_nosync(ctrl->wake_irq);
+		masked = true;
 	}
 
-	clk_prepare_enable(ctrl->hclk);
+	ret = clk_prepare_enable(ctrl->hclk);
+	if (ret) {
+		if (masked)
+			enable_irq(ctrl->wake_irq);
+		return ret;
+	}
 
 	if (ctrl->clock_stop_not_supported) {
 		reinit_completion(&ctrl->enumeration);

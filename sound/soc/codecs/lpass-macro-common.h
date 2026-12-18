@@ -6,6 +6,31 @@
 #ifndef __LPASS_MACRO_COMMON_H__
 #define __LPASS_MACRO_COMMON_H__
 
+#include <linux/clk.h>
+#include <linux/of.h>
+
+/* The Q6PRM hardware votes must bracket the functional clocks and MMIO. */
+static inline int lpass_macro_vote(struct clk *macro, struct clk *dcodec)
+{
+	int ret;
+
+	ret = clk_prepare_enable(macro);
+	if (ret)
+		return ret;
+
+	ret = clk_prepare_enable(dcodec);
+	if (ret)
+		clk_disable_unprepare(macro);
+
+	return ret;
+}
+
+static inline void lpass_macro_unvote(struct clk *macro, struct clk *dcodec)
+{
+	clk_disable_unprepare(dcodec);
+	clk_disable_unprepare(macro);
+}
+
 /* NPL clock is expected */
 #define LPASS_MACRO_FLAG_HAS_NPL_CLOCK		BIT(0)
 /* The soundwire block should be internally reset at probe */

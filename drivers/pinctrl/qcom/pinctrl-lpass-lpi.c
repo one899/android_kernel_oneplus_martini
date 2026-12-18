@@ -6,6 +6,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/cleanup.h>
 #include <linux/gpio/driver.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -32,11 +33,34 @@ struct lpi_pinctrl {
 	char __iomem *tlmm_base;
 	char __iomem *slew_base;
 	struct clk_bulk_data clks[MAX_LPI_NUM_CLKS];
+	bool access_votes;
 	/* Protects from concurrent register updates */
 	struct mutex lock;
 	DECLARE_BITMAP(ever_gpio, MAX_NR_GPIO);
 	const struct lpi_pinctrl_variant_data *data;
 };
+
+/*
+ * MT2110 core/audio are Q6PRM votes. Hold both from the first read to the
+ * last write of each operation, including slew and GPIO direction updates.
+ * The controller is sleepable and Q6PRM may sleep, so vote before locking.
+ */
+static struct lpi_pinctrl *lpi_access_begin(struct lpi_pinctrl *pctrl)
+{
+	int ret;
+
+	if (pctrl->access_votes) {
+		ret = clk_bulk_prepare_enable(MAX_LPI_NUM_CLKS, pctrl->clks);
+		if (ret)
+			return ERR_PTR(ret);
+	}
+
+	return pctrl;
+}
+
+DEFINE_FREE(lpi_access, struct lpi_pinctrl *,
+	    if (!IS_ERR(_T) && _T->access_votes)
+		    clk_bulk_disable_unprepare(MAX_LPI_NUM_CLKS, _T->clks))
 
 static int lpi_gpio_read(struct lpi_pinctrl *state, unsigned int pin,
 			 unsigned int addr)
@@ -118,6 +142,10 @@ static int lpi_gpio_set_mux(struct pinctrl_dev *pctldev, unsigned int function,
 	if (WARN_ON(i == g->nfuncs))
 		return -EINVAL;
 
+	struct lpi_pinctrl *access __free(lpi_access) = lpi_access_begin(pctrl);
+	if (IS_ERR(access))
+		return PTR_ERR(access);
+
 	mutex_lock(&pctrl->lock);
 	val = lpi_gpio_read(pctrl, pin, LPI_GPIO_CFG_REG);
 
@@ -165,6 +193,10 @@ static int lpi_config_get(struct pinctrl_dev *pctldev,
 	int is_out;
 	int pull;
 	u32 ctl_reg;
+
+	struct lpi_pinctrl *access __free(lpi_access) = lpi_access_begin(state);
+	if (IS_ERR(access))
+		return PTR_ERR(access);
 
 	ctl_reg = lpi_gpio_read(state, pin, LPI_GPIO_CFG_REG);
 	is_out = ctl_reg & LPI_GPIO_OE_MASK;
@@ -244,6 +276,10 @@ static int lpi_config_set(struct pinctrl_dev *pctldev, unsigned int group,
 	const struct lpi_pingroup *g;
 	int i, ret;
 	u32 val;
+
+	struct lpi_pinctrl *access __free(lpi_access) = lpi_access_begin(pctrl);
+	if (IS_ERR(access))
+		return PTR_ERR(access);
 
 	g = &pctrl->data->groups[group];
 	for (i = 0; i < nconfs; i++) {
@@ -353,6 +389,10 @@ static int lpi_gpio_get(struct gpio_chip *chip, unsigned int pin)
 {
 	struct lpi_pinctrl *state = gpiochip_get_data(chip);
 
+	struct lpi_pinctrl *access __free(lpi_access) = lpi_access_begin(state);
+	if (IS_ERR(access))
+		return PTR_ERR(access);
+
 	return lpi_gpio_read(state, pin, LPI_GPIO_VALUE_REG) &
 		LPI_GPIO_VALUE_IN_MASK;
 }
@@ -413,6 +453,12 @@ static void lpi_gpio_dbg_show(struct seq_file *s, struct gpio_chip *chip)
 {
 	unsigned int gpio = chip->base;
 	unsigned int i;
+
+	struct lpi_pinctrl *access __free(lpi_access) = lpi_access_begin(gpiochip_get_data(chip));
+	if (IS_ERR(access)) {
+		seq_printf(s, "LPI clocks unavailable: %ld\n", PTR_ERR(access));
+		return;
+	}
 
 	for (i = 0; i < chip->ngpio; i++, gpio++) {
 		lpi_gpio_dbg_show_one(s, NULL, chip, i, gpio);
@@ -503,6 +549,9 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "Can't enable clocks\n");
 
+	pctrl->access_votes = of_machine_is_compatible("oneplus,martini") &&
+		of_device_is_compatible(dev->of_node, "qcom,sm8350-lpass-lpi-pinctrl");
+
 	pctrl->desc.pctlops = &lpi_gpio_pinctrl_ops;
 	pctrl->desc.pmxops = &lpi_gpio_pinmux_ops;
 	pctrl->desc.confops = &lpi_gpio_pinconf_ops;
@@ -536,6 +585,8 @@ int lpi_pinctrl_probe(struct platform_device *pdev)
 		goto err_pinctrl;
 	}
 
+	if (pctrl->access_votes)
+		clk_bulk_disable_unprepare(MAX_LPI_NUM_CLKS, pctrl->clks);
 	return 0;
 
 err_pinctrl:
@@ -552,7 +603,8 @@ void lpi_pinctrl_remove(struct platform_device *pdev)
 	int i;
 
 	mutex_destroy(&pctrl->lock);
-	clk_bulk_disable_unprepare(MAX_LPI_NUM_CLKS, pctrl->clks);
+	if (!pctrl->access_votes)
+		clk_bulk_disable_unprepare(MAX_LPI_NUM_CLKS, pctrl->clks);
 
 	for (i = 0; i < pctrl->data->npins; i++)
 		pinctrl_generic_remove_group(pctrl->ctrl, i);

@@ -691,6 +691,7 @@ struct rx_macro {
 	struct clk *npl;
 	struct clk *macro;
 	struct clk *dcodec;
+	bool runtime_votes;
 	struct clk *fsgen;
 	struct clk_hw hw;
 };
@@ -4272,6 +4273,8 @@ static int rx_macro_disable_clocks(struct device *dev)
 	clk_disable_unprepare(rx->fsgen);
 	clk_disable_unprepare(rx->npl);
 	clk_disable_unprepare(rx->mclk);
+	if (rx->runtime_votes)
+		lpass_macro_unvote(rx->macro, rx->dcodec);
 
 	return 0;
 }
@@ -4309,8 +4312,8 @@ static void rx_macro_cleanup(void *data)
 		rx_macro_disable_clocks(dev);
 	}
 	pm_runtime_set_suspended(dev);
-	clk_disable_unprepare(rx->dcodec);
-	clk_disable_unprepare(rx->macro);
+	if (!rx->runtime_votes)
+		lpass_macro_unvote(rx->macro, rx->dcodec);
 }
 
 static int rx_macro_reg_default_cmp(const void *a, const void *b)
@@ -4451,13 +4454,10 @@ static int rx_macro_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = clk_prepare_enable(rx->macro);
+	rx->runtime_votes = rx->bolero2 && of_machine_is_compatible("oneplus,martini");
+	ret = lpass_macro_vote(rx->macro, rx->dcodec);
 	if (ret)
 		return ret;
-
-	ret = clk_prepare_enable(rx->dcodec);
-	if (ret)
-		goto err_dcodec;
 
 	ret = clk_prepare_enable(rx->mclk);
 	if (ret)
@@ -4519,9 +4519,7 @@ err_fsgen:
 err_npl:
 	clk_disable_unprepare(rx->mclk);
 err_mclk:
-	clk_disable_unprepare(rx->dcodec);
-err_dcodec:
-	clk_disable_unprepare(rx->macro);
+	lpass_macro_unvote(rx->macro, rx->dcodec);
 
 	return ret;
 }
@@ -4570,10 +4568,16 @@ static int rx_macro_runtime_resume(struct device *dev)
 	struct rx_macro *rx = dev_get_drvdata(dev);
 	int ret;
 
+	if (rx->runtime_votes) {
+		ret = lpass_macro_vote(rx->macro, rx->dcodec);
+		if (ret)
+			return ret;
+	}
+
 	ret = clk_prepare_enable(rx->mclk);
 	if (ret) {
 		dev_err(dev, "unable to prepare mclk\n");
-		return ret;
+		goto err_mclk;
 	}
 
 	ret = clk_prepare_enable(rx->npl);
@@ -4602,6 +4606,9 @@ err_fsgen:
 err_npl:
 	clk_disable_unprepare(rx->mclk);
 
+err_mclk:
+	if (rx->runtime_votes)
+		lpass_macro_unvote(rx->macro, rx->dcodec);
 	return ret;
 }
 

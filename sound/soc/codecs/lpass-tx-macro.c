@@ -324,6 +324,7 @@ struct tx_macro {
 	struct clk *npl;
 	struct clk *macro;
 	struct clk *dcodec;
+	bool runtime_votes;
 	struct clk *fsgen;
 	struct clk_hw hw;
 	bool dec_active[NUM_DECIMATORS];
@@ -4128,6 +4129,8 @@ static int tx_macro_disable_clocks(struct device *dev)
 	clk_disable_unprepare(tx->fsgen);
 	clk_disable_unprepare(tx->npl);
 	clk_disable_unprepare(tx->mclk);
+	if (tx->runtime_votes)
+		lpass_macro_unvote(tx->macro, tx->dcodec);
 
 	return 0;
 }
@@ -4173,8 +4176,8 @@ static void tx_macro_cleanup(void *data)
 		tx_macro_disable_clocks(dev);
 	pm_runtime_set_suspended(dev);
 
-	clk_disable_unprepare(tx->dcodec);
-	clk_disable_unprepare(tx->macro);
+	if (!tx->runtime_votes)
+		lpass_macro_unvote(tx->macro, tx->dcodec);
 	lpass_macro_pds_exit(tx->pds);
 }
 
@@ -4279,13 +4282,10 @@ static int tx_macro_probe(struct platform_device *pdev)
 	if (ret)
 		goto err;
 
-	ret = clk_prepare_enable(tx->macro);
+	tx->runtime_votes = tx->bolero2 && of_machine_is_compatible("oneplus,martini");
+	ret = lpass_macro_vote(tx->macro, tx->dcodec);
 	if (ret)
 		goto err;
-
-	ret = clk_prepare_enable(tx->dcodec);
-	if (ret)
-		goto err_dcodec;
 
 	ret = clk_prepare_enable(tx->mclk);
 	if (ret)
@@ -4359,9 +4359,7 @@ err_fsgen:
 err_npl:
 	clk_disable_unprepare(tx->mclk);
 err_mclk:
-	clk_disable_unprepare(tx->dcodec);
-err_dcodec:
-	clk_disable_unprepare(tx->macro);
+	lpass_macro_unvote(tx->macro, tx->dcodec);
 err:
 	lpass_macro_pds_exit(tx->pds);
 
@@ -4373,10 +4371,16 @@ static int tx_macro_runtime_resume(struct device *dev)
 	struct tx_macro *tx = dev_get_drvdata(dev);
 	int ret;
 
+	if (tx->runtime_votes) {
+		ret = lpass_macro_vote(tx->macro, tx->dcodec);
+		if (ret)
+			return ret;
+	}
+
 	ret = clk_prepare_enable(tx->mclk);
 	if (ret) {
 		dev_err(dev, "unable to prepare mclk\n");
-		return ret;
+		goto err_mclk;
 	}
 
 	ret = clk_prepare_enable(tx->npl);
@@ -4406,6 +4410,9 @@ err_fsgen:
 err_npl:
 	clk_disable_unprepare(tx->mclk);
 
+err_mclk:
+	if (tx->runtime_votes)
+		lpass_macro_unvote(tx->macro, tx->dcodec);
 	return ret;
 }
 
