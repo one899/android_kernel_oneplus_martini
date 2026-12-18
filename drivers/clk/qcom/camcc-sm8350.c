@@ -2666,6 +2666,16 @@ static struct gdsc ife_2_gdsc = {
 	.parent = &titan_top_gdsc.pd,
 };
 
+/* SBI has no 9RT clients and cannot be forced on at probe. */
+static struct gdsc martini_sbi_gdsc = {
+	.gdscr = 0x9004,
+	.pd = {
+		.name = "sbi_gdsc",
+	},
+	.pwrsts = PWRSTS_OFF_ON,
+	.parent = &titan_top_gdsc.pd,
+};
+
 static struct gdsc *cam_cc_lahaina_gdscs[] = {
 	[0] = &bps_gdsc,
 	[1] = &ipe_0_gdsc,
@@ -2740,6 +2750,9 @@ static int cam_cc_lahaina_probe(struct platform_device *pdev)
 	/* Bring up titan_top_gdsc before gdsc_init enables sub-GDSCs */
 	regmap_update_bits(regmap, 0xc120, BIT(0), 0);
 	udelay(20);
+
+	if (of_machine_is_compatible("oneplus,martini"))
+		cam_cc_lahaina_gdscs[2] = &martini_sbi_gdsc;
 
 	ret = qcom_cc_really_probe(&pdev->dev, &cam_cc_lahaina_desc, regmap);
 	pm_runtime_put(&pdev->dev);
