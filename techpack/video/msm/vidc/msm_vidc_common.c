@@ -604,7 +604,12 @@ int msm_comm_ctrl_init(struct msm_vidc_inst *inst,
 		}
 
 		ctrl->flags |= drv_ctrls[idx].flags;
-		ctrl->flags |= V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+		/* G_CTRL and G_EXT_CTRLS must see the current port requirements. */
+		if (ctrl->id == V4L2_CID_MIN_BUFFERS_FOR_CAPTURE ||
+		    ctrl->id == V4L2_CID_MIN_BUFFERS_FOR_OUTPUT)
+			ctrl->flags |= V4L2_CTRL_FLAG_VOLATILE;
+		else
+			ctrl->flags |= V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
 		inst->ctrls[idx] = ctrl;
 	}
 	inst->num_ctrls = num_ctrls;
@@ -5670,6 +5675,9 @@ int msm_comm_flush(struct msm_vidc_inst *inst, u32 flags)
 	mutex_unlock(&inst->registeredbufs.lock);
 
 	hdev = inst->core->device;
+	s_vpr_h(inst->sid, "pre-flush ETB=%d EBD=%d FTB=%d FBD=%d\n",
+		READ_ONCE(inst->count.etb), READ_ONCE(inst->count.ebd),
+		READ_ONCE(inst->count.ftb), READ_ONCE(inst->count.fbd));
 	if (ip_flush) {
 		s_vpr_h(inst->sid, "Send flush on all ports to firmware\n");
 		rc = call_hfi_op(hdev, session_flush, inst->session,

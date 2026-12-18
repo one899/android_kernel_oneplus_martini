@@ -1434,12 +1434,14 @@ static int try_get_ctrl_for_instance(struct msm_vidc_inst *inst,
 			inst->level, inst->sid);
 		break;
 	case V4L2_CID_MIN_BUFFERS_FOR_CAPTURE:
-		ctrl->val = inst->fmts[OUTPUT_PORT].count_min_host;
+		ctrl->val = READ_ONCE(inst->fmts[OUTPUT_PORT].count_min_host) ?:
+			ctrl->default_value;
 		s_vpr_h(inst->sid, "g_min: OUTPUT_PORT count_min_host %d\n",
 			ctrl->val);
 		break;
 	case V4L2_CID_MIN_BUFFERS_FOR_OUTPUT:
-		ctrl->val = inst->fmts[INPUT_PORT].count_min_host;
+		ctrl->val = READ_ONCE(inst->fmts[INPUT_PORT].count_min_host) ?:
+			ctrl->default_value;
 		s_vpr_h(inst->sid, "g_min: INPUT_PORT count_min_host %d\n",
 			ctrl->val);
 		break;
@@ -1467,8 +1469,16 @@ static int try_get_ctrl_for_instance(struct msm_vidc_inst *inst,
 	return rc;
 }
 
-static const struct v4l2_ctrl_ops msm_vidc_ctrl_ops = {
+static int msm_vidc_op_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct msm_vidc_inst *inst;
 
+	inst = container_of(ctrl->handler, struct msm_vidc_inst, ctrl_handler);
+	return try_get_ctrl_for_instance(inst, ctrl);
+}
+
+static const struct v4l2_ctrl_ops msm_vidc_ctrl_ops = {
+	.g_volatile_ctrl = msm_vidc_op_g_volatile_ctrl,
 	.s_ctrl = msm_vidc_op_s_ctrl,
 };
 

@@ -781,3 +781,6 @@ module_exit(msm_vidc_exit);
 
 MODULE_SOFTDEP("pre: subsys-pil-tz");
 MODULE_LICENSE("GPL v2");
+
+MODULE_DESCRIPTION("Lahaina VIDC for MT2110");
+MODULE_IMPORT_NS("DMA_BUF");

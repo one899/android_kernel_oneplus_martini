@@ -1062,10 +1062,17 @@ static int venus_hfi_suspend(void *dev)
 	if (!device) {
 		d_vpr_e("%s: invalid device\n", __func__);
 		return -EINVAL;
-	} else if (!device->res->sw_power_collapsible) {
-		return -ENOTSUPP;
 	}
 
+	/*
+	 * The Martini host manages the MVS domains itself. Runtime
+	 * inter-frame collapse remains off, but system suspend must wait
+	 * for HW idle and SYS_PC_PREP before the SMMU loses context.
+	 * __power_collapse() returns immediately for an unpowered core.
+	 */
+	if (!device->res->sw_power_collapsible &&
+	    !of_machine_is_compatible("oneplus,martini"))
+		return -ENOTSUPP;
 	d_vpr_h("Suspending Venus\n");
 	mutex_lock(&device->lock);
 	rc = __power_collapse(device, true);
@@ -1152,17 +1159,31 @@ static int __set_clk_rate(struct venus_hfi_device *device,
 static int __set_clocks(struct venus_hfi_device *device, u32 freq, u32 sid)
 {
 	struct clock_info *cl;
+	u32 previous = device->clk_freq;
 	int rc = 0;
 
 	/* bail early if requested clk_freq is not changed */
 	if (freq == device->clk_freq)
 		return 0;
 
+	if (freq > previous) {
+		rc = martini_vidc_vote(device, freq);
+		if (rc) {
+			martini_vidc_vote(device, previous);
+			return rc;
+		}
+	}
+
 	venus_hfi_for_each_clock(device, cl) {
 		if (cl->has_scaling) {/* has_scaling */
 			rc = __set_clk_rate(device, cl, freq, sid);
-			if (rc)
+			if (rc) {
+				/* Keep the higher vote if only one clock changed.
+				 * Retry the whole transition on the next request.
+				 */
+				device->clk_freq = previous;
 				return rc;
+			}
 
 			trace_msm_vidc_perf_clock_scale(cl->name, freq);
 			s_vpr_p(sid, "Scaling clock %s to %u\n",
@@ -1170,6 +1191,8 @@ static int __set_clocks(struct venus_hfi_device *device, u32 freq, u32 sid)
 		}
 	}
 
+	if (freq < previous)
+		return martini_vidc_vote(device, freq);
 	return 0;
 }
 
