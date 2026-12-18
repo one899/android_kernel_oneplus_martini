@@ -32,6 +32,7 @@
 #include <drm/drm_probe_helper.h>
 
 #include <video/mipi_display.h>
+#include "martini-ssc-lcd.h"
 
 /*
  * Samsung DDIC vendor commands. The PPS is written as a DCS long write of the
@@ -382,6 +383,7 @@ static int ams662zs01_disable(struct drm_panel *panel)
 
 	mutex_lock(&ctx->bl_lock);
 	ctx->bl_ready = false;
+	martini_lcd_power_status(0);
 	mutex_unlock(&ctx->bl_lock);
 	cancel_delayed_work_sync(&ctx->readback_work);
 	dev_info(&ctx->dsi->dev, "AMS662ZS01 display off requested\n");
@@ -472,6 +474,15 @@ static const struct drm_panel_funcs ams662zs01_panel_funcs = {
 
 static int ams662zs01_apply_aod_locked(struct mipi_dsi_device *dsi, struct ams662zs01 *ctx);
 
+static int ams662zs01_write_brightness(struct mipi_dsi_device *dsi, u16 level)
+{
+	int ret = mipi_dsi_dcs_set_display_brightness_large(dsi, level);
+
+	if (!ret)
+		martini_lcd_brightness_changed(level);
+	return ret;
+}
+
 static int ams662zs01_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
@@ -492,6 +503,8 @@ static int ams662zs01_bl_update_status(struct backlight_device *bl)
 			goto out;
 		}
 		ctx->need_display_on = false;
+		if (!ctx->in_aod)
+			martini_lcd_power_status(2);
 	}
 	if (ctx->in_aod && !ctx->fod_hbm_active) {
 		ret = ams662zs01_apply_aod_locked(dsi, ctx);
@@ -519,7 +532,7 @@ static int ams662zs01_bl_update_status(struct backlight_device *bl)
 					     high, brightness);
 		}
 	}
-	ret = mipi_dsi_dcs_set_display_brightness_large(dsi, brightness);
+	ret = ams662zs01_write_brightness(dsi, brightness);
 	if (first_light || ret)
 		dev_info(&dsi->dev, "AMS662ZS01 brightness write: first=%d level=%u ret=%d\n",
 			 first_light, brightness, ret);
@@ -627,6 +640,7 @@ static int ams662zs01_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, ret, "Failed to attach to DSI host\n");
 	}
 
+	martini_lcd_register(dev);
 	return 0;
 }
 
@@ -1002,7 +1016,7 @@ int ams662zs01_set_power_status(int status)
 						if (!ams662zs01_hbm_switch(dsi, true))
 							ctx->brightness_range = AMS662ZS01_RANGE_HIGH;
 					}
-					mipi_dsi_dcs_set_display_brightness_large(dsi, bl);
+					ams662zs01_write_brightness(dsi, bl);
 				}
 			}
 		}
@@ -1010,6 +1024,8 @@ int ams662zs01_set_power_status(int status)
 		/* OPLUS_DISPLAY_POWER_OFF (0) */
 		ctx->in_aod = false;
 	}
+	if (!ret)
+		martini_lcd_power_status(status);
 	dev_info(&dsi->dev, "AMS662ZS01 power_status=%d in_aod=%d ready=%d ret=%d\n",
 		 status, ctx->in_aod, ctx->bl_ready, ret);
 	mutex_unlock(&ctx->bl_lock);
@@ -1051,7 +1067,7 @@ int ams662zs01_set_hbm(bool on)
 						ams662zs01_apply_refresh_locked(dsi, ctx);
 					if (ctx->panel.backlight) {
 						u16 bl = backlight_get_brightness(ctx->panel.backlight);
-						mipi_dsi_dcs_set_display_brightness_large(dsi, bl);
+						ams662zs01_write_brightness(dsi, bl);
 					}
 				}
 			}
