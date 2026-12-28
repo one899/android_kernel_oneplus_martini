@@ -131,7 +131,14 @@
 	{ mix_name, "TX_CODEC_DMA_TX_3", "TX_CODEC_DMA_TX_3"},	\
 	{ mix_name, "TX_CDC_DMA_TX_3", "TX_CODEC_DMA_TX_3"},	\
 	{ mix_name, "TX_CODEC_DMA_TX_4", "TX_CODEC_DMA_TX_4"},	\
-	{ mix_name, "TX_CODEC_DMA_TX_5", "TX_CODEC_DMA_TX_5"}
+	{ mix_name, "TX_CODEC_DMA_TX_5", "TX_CODEC_DMA_TX_5"},	\
+	{ mix_name, "VOC_REC_UL", "TX_CODEC_DMA_TX_3"},	\
+	{ mix_name, "VOC_REC_DL", "TX_CODEC_DMA_TX_3"}
+
+static int msm_routing_get_voc_rec(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_value *ucontrol);
+static int msm_routing_put_voc_rec(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_value *ucontrol);
 
 #define Q6ROUTING_TX_MIXERS(id)						\
 	SOC_SINGLE_EXT("PRI_MI2S_TX", PRIMARY_MI2S_TX,			\
@@ -334,7 +341,13 @@
 		msm_routing_put_audio_mixer),				\
 	SOC_SINGLE_EXT("TX_CODEC_DMA_TX_5", TX_CODEC_DMA_TX_5,		\
 		id, 1, 0, msm_routing_get_audio_mixer,			\
-		msm_routing_put_audio_mixer),
+		msm_routing_put_audio_mixer),				\
+	SOC_SINGLE_EXT("VOC_REC_UL", BIT(0),				\
+		id, 1, 0, msm_routing_get_voc_rec,			\
+		msm_routing_put_voc_rec),				\
+	SOC_SINGLE_EXT("VOC_REC_DL", BIT(1),				\
+		id, 1, 0, msm_routing_get_voc_rec,			\
+		msm_routing_put_voc_rec),
 
 struct session_data {
 	int state;
@@ -350,6 +363,10 @@ struct session_data {
 	int fedai_id;
 	unsigned long copp_map;
 	struct q6copp *copps[MAX_COPPS_PER_PORT];
+	u8 voc_rec_mask;
+	bool voc_rec_active;
+	struct q6copp *voc_copps[2];
+	bool voc_afe_started[2];
 };
 
 struct msm_routing_data {
@@ -360,6 +377,13 @@ struct msm_routing_data {
 };
 
 static struct msm_routing_data *routing_data;
+static const struct q6routing_voice_rec_ops *g_voice_rec_ops;
+
+void q6routing_register_voice_rec_ops(const struct q6routing_voice_rec_ops *ops)
+{
+	g_voice_rec_ops = ops;
+}
+EXPORT_SYMBOL_GPL(q6routing_register_voice_rec_ops);
 
 /**
  * q6routing_stream_open() - Register a new stream for route setup
@@ -386,6 +410,57 @@ int q6routing_stream_open(int fedai_id, int perf_mode,
 	}
 
 	session = &routing_data->sessions[stream_id - 1];
+	if (stream_type == SNDRV_PCM_STREAM_CAPTURE && session->voc_rec_mask) {
+		bool ul = !!(session->voc_rec_mask & BIT(0));
+		bool dl = !!(session->voc_rec_mask & BIT(1));
+		int vports[2] = { VOICE_RECORD_TX, VOICE_RECORD_RX };
+		bool ven[2] = { ul, dl };
+		int k;
+
+		mutex_lock(&routing_data->lock);
+		session->fedai_id = fedai_id;
+		session->path_type = ADM_PATH_LIVE_REC;
+		num_copps = 0;
+		for (k = 0; k < 2; k++) {
+			session->voc_afe_started[k] = false;
+			if (!ven[k])
+				continue;
+			if (q6afe_start_pseudo_port(vports[k]) == 0)
+				session->voc_afe_started[k] = true;
+			copp = q6adm_open(routing_data->dev, vports[k],
+					  ADM_PATH_LIVE_REC, 16000, 1,
+					  NULL_COPP_TOPOLOGY, perf_mode, 16, 0, 0);
+			if (IS_ERR_OR_NULL(copp)) {
+				dev_err(routing_data->dev, "voc_rec q6adm_open port=%d failed\n", vports[k]);
+				continue;
+			}
+			session->voc_copps[k] = copp;
+			payload.port_id[num_copps] = vports[k];
+			payload.copp_idx[num_copps] = q6adm_get_copp_id(copp);
+			num_copps++;
+		}
+		if (!num_copps) {
+			session->fedai_id = -1;
+			mutex_unlock(&routing_data->lock);
+			return -EINVAL;
+		}
+		{
+			int mret;
+			payload.num_copps = num_copps;
+			payload.session_id = stream_id;
+			mret = q6adm_matrix_map(routing_data->dev, ADM_PATH_LIVE_REC, payload, perf_mode);
+			if (g_voice_rec_ops && g_voice_rec_ops->start) {
+				int vret = g_voice_rec_ops->start(ul, dl);
+				if (vret)
+					dev_warn(routing_data->dev, "voice_rec start(ul=%d,dl=%d) returned %d\n", ul, dl, vret);
+			}
+			session->voc_rec_active = true;
+			mutex_unlock(&routing_data->lock);
+			dev_info(routing_data->dev, "voc_rec stream %d opened (ul=%d dl=%d copps=%d mret=%d)\n",
+				 stream_id, ul, dl, num_copps, mret);
+		}
+		return 0;
+	}
 	if (session->port_id < 0) {
 		dev_err(routing_data->dev, "Routing not setup for MultiMedia%d Session\n",
 			session->fedai_id);
@@ -470,6 +545,24 @@ void q6routing_stream_close(int fedai_id, int stream_type)
 	session = get_session_from_id(routing_data, fedai_id);
 	if (!session)
 		return;
+
+	if (session->voc_rec_active) {
+		int vports[2] = { VOICE_RECORD_TX, VOICE_RECORD_RX };
+		int k;
+		if (g_voice_rec_ops && g_voice_rec_ops->stop)
+			g_voice_rec_ops->stop();
+		for (k = 0; k < 2; k++) {
+			if (session->voc_copps[k]) {
+				q6adm_close(routing_data->dev, session->voc_copps[k]);
+				session->voc_copps[k] = NULL;
+			}
+			if (session->voc_afe_started[k]) {
+				q6afe_stop_pseudo_port(vports[k]);
+				session->voc_afe_started[k] = false;
+			}
+		}
+		session->voc_rec_active = false;
+	}
 
 	for_each_set_bit(idx, &session->copp_map, MAX_COPPS_PER_PORT) {
 		if (session->copps[idx]) {
@@ -1142,6 +1235,43 @@ static int q6routing_reg_write(struct snd_soc_component *component,
 {
 	/* dummy */
 	return 0;
+}
+
+static int msm_routing_get_voc_rec(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_dapm_context *dapm = snd_soc_dapm_kcontrol_dapm(kcontrol);
+	struct snd_soc_component *c = snd_soc_dapm_to_component(dapm);
+	struct msm_routing_data *data = dev_get_drvdata(c->dev);
+	struct soc_mixer_control *mc = (struct soc_mixer_control *)kcontrol->private_value;
+	struct session_data *session = &data->sessions[mc->shift];
+
+	ucontrol->value.integer.value[0] = !!(session->voc_rec_mask & mc->reg);
+	return 0;
+}
+
+static int msm_routing_put_voc_rec(struct snd_kcontrol *kcontrol,
+				   struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_dapm_context *dapm = snd_soc_dapm_kcontrol_dapm(kcontrol);
+	struct snd_soc_component *c = snd_soc_dapm_to_component(dapm);
+	struct msm_routing_data *data = dev_get_drvdata(c->dev);
+	struct soc_mixer_control *mc = (struct soc_mixer_control *)kcontrol->private_value;
+	struct session_data *session = &data->sessions[mc->shift];
+	int val = ucontrol->value.integer.value[0] ? 1 : 0;
+
+	if (val) {
+		if (session->voc_rec_mask & mc->reg)
+			return 0;
+		session->voc_rec_mask |= (u8)mc->reg;
+		snd_soc_dapm_mixer_update_power(dapm, kcontrol, 1, NULL);
+	} else {
+		if (!(session->voc_rec_mask & mc->reg))
+			return 0;
+		session->voc_rec_mask &= ~(u8)mc->reg;
+		snd_soc_dapm_mixer_update_power(dapm, kcontrol, 0, NULL);
+	}
+	return 1;
 }
 
 static const struct snd_soc_component_driver msm_soc_routing_component = {

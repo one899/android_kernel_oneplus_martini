@@ -27,6 +27,22 @@
 
 /* AFE CMDs */
 #define AFE_PORT_CMD_DEVICE_START	0x000100E5
+#define AFE_PSEUDOPORT_CMD_START	0x000100CF
+#define AFE_PSEUDOPORT_CMD_STOP		0x000100D0
+#define AFE_PSEUDOPORT_TIMING_MODE_FTRT	1
+
+struct afe_pseudoport_start_command {
+	u16 port_id;
+	u16 timing;
+} __packed;
+
+struct afe_pseudoport_stop_command {
+	u16 port_id;
+	u16 reserved;
+} __packed;
+
+static struct q6afe *g_q6afe;
+
 #define AFE_PORT_CMD_DEVICE_STOP	0x000100E6
 #define AFE_PORT_CMD_SET_PARAM_V2	0x000100EF
 #define AFE_PORT_CMD_SET_PARAM_V3	0x000100FA
@@ -44,6 +60,8 @@
 #define AFE_PARAM_ID_INT_DIGITAL_CDC_CLK_CONFIG	0x00010239
 
 #define AFE_PARAM_ID_SLIMBUS_CONFIG    0x00010212
+#define AFE_PARAM_ID_PSEUDO_PORT_CFG   0x00010219
+#define AFE_API_VERSION_PSEUDO_PORT_CFG 0x1
 #define AFE_PARAM_ID_I2S_CONFIG	0x0001020D
 #define AFE_PARAM_ID_TDM_CONFIG	0x0001029D
 #define AFE_PARAM_ID_PORT_SLOT_MAPPING_CONFIG	0x00010297
@@ -86,6 +104,8 @@
 
 /* USB AFE port */
 #define AFE_PORT_ID_USB_RX                       0x7000
+#define AFE_PORT_ID_VOICE_RECORD_RX              0x8003
+#define AFE_PORT_ID_VOICE_RECORD_TX              0x8004
 
 #define AFE_API_VERSION_SLIMBUS_CONFIG 0x1
 /* Clock set API version */
@@ -935,6 +955,8 @@ static struct afe_port_map port_maps[AFE_PORT_MAX] = {
 	[RX_CODEC_DMA_RX_7] = { AFE_PORT_ID_RX_CODEC_DMA_RX_7,
 				RX_CODEC_DMA_RX_7, 1, 1},
 	[USB_RX] = { AFE_PORT_ID_USB_RX, USB_RX, 1, 1},
+	[VOICE_RECORD_RX] = { AFE_PORT_ID_VOICE_RECORD_RX, VOICE_RECORD_RX, 0, 1},
+	[VOICE_RECORD_TX] = { AFE_PORT_ID_VOICE_RECORD_TX, VOICE_RECORD_TX, 0, 1},
 };
 
 static void q6afe_port_free(struct kref *ref)
@@ -990,6 +1012,8 @@ static int q6afe_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 		switch (res->opcode) {
 		case AFE_CMD_REMOTE_LPASS_CORE_HW_VOTE_REQUEST:
 		case AFE_CMD_REMOTE_LPASS_CORE_HW_DEVOTE_REQUEST:
+		case AFE_PSEUDOPORT_CMD_START:
+		case AFE_PSEUDOPORT_CMD_STOP:
 			afe->result = *res;
 			wake_up(&afe->wait);
 			break;
@@ -1771,8 +1795,8 @@ int q6afe_port_start(struct q6afe_port *port)
 
 	if (param_id == AFE_PARAM_ID_SLIMBUS_CONFIG) {
 		q6afe_bt_a2dp_pre_start(port_id, &port->port_cfg.slim_cfg.data_format);
-		if (port_id == 0x400e) /* MARTINI_SLIM7_START_LOG */
-			dev_info(afe->dev, "SLIMBUS_7_RX cfg: sr=%u bw=%u ch=%u fmt=%u ch0=%u\n",
+		if (port_id == 0x400e || port_id == 0x400f) /* MARTINI_SLIM7_START_LOG */
+			dev_info(afe->dev, "SLIMBUS_7_%s cfg: sr=%u bw=%u ch=%u fmt=%u ch0=%u\n", port_id == 0x400e ? "RX" : "TX",
 				 port->port_cfg.slim_cfg.sample_rate,
 				 port->port_cfg.slim_cfg.bit_width,
 				 port->port_cfg.slim_cfg.num_channels,
@@ -1842,6 +1866,142 @@ int q6afe_port_start(struct q6afe_port *port)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(q6afe_port_start);
+
+/* MARTINI_R479_PSEUDO_PORT_V2: match stock 5.4 q6_dlkm.ko __afe_port_start for 0x8003/0x8004 */
+struct afe_param_id_pseudo_port_cfg {
+	u32 pseud_port_cfg_minor_version;
+	u16 bit_width;
+	u16 num_channels;
+	u16 data_format;
+	u16 timing_mode;
+	u32 sample_rate;
+} __packed;
+
+int q6afe_start_pseudo_port(int index)
+{
+	struct q6afe *afe = g_q6afe;
+	struct afe_port_cmd_set_param_v2 *param;
+	struct afe_port_param_data_v2 *pdata;
+	struct afe_param_id_pseudo_port_cfg cfg;
+	struct afe_port_cmd_device_start *start;
+	struct apr_pkt *pkt;
+	int pkt_size, cfg_ret, ret;
+	u16 port_id;
+	void *p, *pl;
+
+	if (!afe || index < 0 || index >= AFE_PORT_MAX)
+		return -EINVAL;
+
+	port_id = port_maps[index].port_id;
+
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.pseud_port_cfg_minor_version = AFE_API_VERSION_PSEUDO_PORT_CFG;
+	cfg.bit_width = 16;
+	cfg.num_channels = 1;
+	cfg.data_format = 0;
+	cfg.timing_mode = AFE_PSEUDOPORT_TIMING_MODE_FTRT;
+	cfg.sample_rate = 16000;
+
+	pkt_size = APR_HDR_SIZE + sizeof(*param) + sizeof(*pdata) + sizeof(cfg);
+	p = kzalloc(pkt_size, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+
+	pkt = p;
+	param = p + APR_HDR_SIZE;
+	pdata = p + APR_HDR_SIZE + sizeof(*param);
+	pl = p + APR_HDR_SIZE + sizeof(*param) + sizeof(*pdata);
+	memcpy(pl, &cfg, sizeof(cfg));
+
+	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					   APR_HDR_LEN(APR_HDR_SIZE),
+					   APR_PKT_VER);
+	pkt->hdr.pkt_size = pkt_size;
+	pkt->hdr.src_port = 0;
+	pkt->hdr.dest_port = 0;
+	pkt->hdr.token = AFE_CLK_TOKEN;
+	pkt->hdr.opcode = AFE_PORT_CMD_SET_PARAM_V2;
+
+	param->port_id = port_id;
+	param->payload_size = sizeof(*pdata) + sizeof(cfg);
+	param->payload_address_lsw = 0;
+	param->payload_address_msw = 0;
+	param->mem_map_handle = 0;
+	pdata->module_id = AFE_MODULE_AUDIO_DEV_INTERFACE;
+	pdata->param_id = AFE_PARAM_ID_PSEUDO_PORT_CFG;
+	pdata->param_size = sizeof(cfg);
+
+	cfg_ret = afe_apr_send_pkt(afe, pkt, NULL, AFE_PORT_CMD_SET_PARAM_V2);
+	kfree(pkt);
+	if (cfg_ret) {
+		dev_err(afe->dev, "q6afe: pseudo_port 0x%x set_param_v2 failed ret=%d status=0x%x\n",
+			port_id, cfg_ret, afe->result.status);
+		return cfg_ret;
+	}
+
+	pkt_size = APR_HDR_SIZE + sizeof(*start);
+	p = kzalloc(pkt_size, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+
+	pkt = p;
+	start = p + APR_HDR_SIZE;
+	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					   APR_HDR_LEN(APR_HDR_SIZE),
+					   APR_PKT_VER);
+	pkt->hdr.pkt_size = pkt_size;
+	pkt->hdr.src_port = 0;
+	pkt->hdr.dest_port = 0;
+	pkt->hdr.token = AFE_CLK_TOKEN;
+	pkt->hdr.opcode = AFE_PORT_CMD_DEVICE_START;
+	start->port_id = port_id;
+
+	ret = afe_apr_send_pkt(afe, pkt, NULL, AFE_PORT_CMD_DEVICE_START);
+	dev_info(afe->dev, "q6afe: pseudo_port 0x%x start cfg_ret=%d ret=%d status=0x%x\n",
+		 port_id, cfg_ret, ret, afe->result.status);
+	kfree(pkt);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6afe_start_pseudo_port);
+
+int q6afe_stop_pseudo_port(int index)
+{
+	struct q6afe *afe = g_q6afe;
+	struct afe_port_cmd_device_stop *stop;
+	struct apr_pkt *pkt;
+	int pkt_size, ret;
+	u16 port_id;
+	void *p;
+
+	if (!afe || index < 0 || index >= AFE_PORT_MAX)
+		return -EINVAL;
+
+	port_id = port_maps[index].port_id;
+	pkt_size = APR_HDR_SIZE + sizeof(*stop);
+	p = kzalloc(pkt_size, GFP_KERNEL);
+	if (!p)
+		return -ENOMEM;
+
+	pkt = p;
+	stop = p + APR_HDR_SIZE;
+	pkt->hdr.hdr_field = APR_HDR_FIELD(APR_MSG_TYPE_SEQ_CMD,
+					   APR_HDR_LEN(APR_HDR_SIZE),
+					   APR_PKT_VER);
+	pkt->hdr.pkt_size = pkt_size;
+	pkt->hdr.src_port = 0;
+	pkt->hdr.dest_port = 0;
+	pkt->hdr.token = AFE_CLK_TOKEN;
+	pkt->hdr.opcode = AFE_PORT_CMD_DEVICE_STOP;
+	stop->port_id = port_id;
+	stop->reserved = 0;
+
+	ret = afe_apr_send_pkt(afe, pkt, NULL, AFE_PORT_CMD_DEVICE_STOP);
+	dev_info(afe->dev, "q6afe: pseudo_port 0x%x stop ret=%d status=0x%x\n",
+		 port_id, ret, afe->result.status);
+	kfree(pkt);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(q6afe_stop_pseudo_port);
 
 /**
  * q6afe_port_get_from_id() - Get port instance from a port id
@@ -2066,6 +2226,7 @@ static int q6afe_probe(struct apr_device *adev)
 	spin_lock_init(&afe->port_list_lock);
 
 	dev_set_drvdata(dev, afe);
+	g_q6afe = afe;
 
 	return devm_of_platform_populate(dev);
 }

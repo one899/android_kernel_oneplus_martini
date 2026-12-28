@@ -22,7 +22,9 @@
 #include <sound/soc.h>
 #include <sound/soc-dapm.h>
 #include <dt-bindings/sound/qcom,q6afe.h>
+#include <linux/workqueue.h>
 #include "q6afe.h"
+#include "q6routing.h"
 
 #define Q6VOICE_TIMEOUT_MS	1500
 #define Q6VOICE_SESSION_NAME_LEN 20
@@ -39,6 +41,10 @@
 #define VSS_IMVM_CMD_STOP_VOICE				0x00011192
 
 #define VSS_ISTREAM_CMD_CREATE_PASSIVE_CONTROL_SESSION	0x00011140
+#define VSS_ISTREAM_CMD_START_RECORD			0x000112BE
+#define VSS_ISTREAM_CMD_STOP_RECORD			0x00011237
+#define VSS_TAP_POINT_NONE				0x00010F78
+#define VSS_TAP_POINT_STREAM_END			0x00010F79
 
 #define VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V2	0x000112BF
 #define VSS_IVOCPROC_CMD_CREATE_FULL_CONTROL_SESSION_V3	0x00013169
@@ -86,12 +92,24 @@ struct q6voice_session {
 	u16 cvp_handle;
 	int rx_dai_id;
 	int tx_dai_id;
+	int active_rx_port;
+	int active_tx_port;
 	int open_count;
 	bool started;
+	bool rec_active;
 	bool tx_muted;
 	bool rx_muted;
+	struct delayed_work reroute_work;
 	struct mutex lock;
 };
+
+struct q6voice_rec_start_pkt {
+	struct apr_hdr hdr;
+	u32 rx_tap_point;
+	u32 tx_tap_point;
+	u16 port_id;
+	u32 mode;
+} __packed;
 
 struct q6voice_mvm_create_pkt {
 	struct apr_hdr hdr;
@@ -317,7 +335,13 @@ static void q6voice_stop_locked(struct q6voice_session *s)
 		q6voice_send_simple(&g_mvm, src, s->mvm_handle, APRV2_IBASIC_CMD_DESTROY_SESSION);
 		s->mvm_handle = 0;
 	}
+	if (s->rec_active && s->cvs_handle) {
+		q6voice_send_simple(&g_cvs, src, s->cvs_handle, VSS_ISTREAM_CMD_STOP_RECORD);
+		s->rec_active = false;
+	}
 	s->started = false;
+	s->active_rx_port = -1;
+	s->active_tx_port = -1;
 	pr_info("q6voice: session %s stopped\n", s->vsid_name);
 }
 
@@ -399,6 +423,8 @@ static int q6voice_start_locked(struct q6voice_session *s)
 	if (ret)
 		goto err;
 
+	s->active_rx_port = rx_port;
+	s->active_tx_port = tx_port;
 	s->started = true;
 	pr_info("q6voice: session %s started (mvm=0x%x cvs=0x%x cvp=0x%x)\n",
 		s->vsid_name, s->mvm_handle, s->cvs_handle, s->cvp_handle);
@@ -409,6 +435,86 @@ err:
 	q6voice_stop_locked(s);
 	return ret;
 }
+
+static void q6voice_reroute_work_fn(struct work_struct *work)
+{
+	struct q6voice_session *s = container_of(to_delayed_work(work),
+						 struct q6voice_session,
+						 reroute_work);
+	int new_rx, new_tx;
+
+	mutex_lock(&s->lock);
+	if (!s->started || s->open_count <= 0 ||
+	    s->rx_dai_id < 0 || s->tx_dai_id < 0) {
+		mutex_unlock(&s->lock);
+		return;
+	}
+	new_rx = q6afe_get_port_id(s->rx_dai_id);
+	new_tx = q6afe_get_port_id(s->tx_dai_id);
+	if (new_rx < 0 || new_tx < 0 ||
+	    (new_rx == s->active_rx_port && new_tx == s->active_tx_port)) {
+		mutex_unlock(&s->lock);
+		return;
+	}
+	pr_info("q6voice: rerouting %s rx 0x%x->0x%x tx 0x%x->0x%x\n",
+		s->vsid_name, s->active_rx_port, new_rx, s->active_tx_port, new_tx);
+	q6voice_stop_locked(s);
+	q6voice_start_locked(s);
+	mutex_unlock(&s->lock);
+}
+
+static int q6voice_start_record(bool ul, bool dl)
+{
+	int i, ret = -ENODEV;
+
+	for (i = 0; i < Q6VOICE_PATH_COUNT; i++) {
+		struct q6voice_session *s = &g_sessions[i];
+		struct q6voice_rec_start_pkt pkt;
+
+		mutex_lock(&s->lock);
+		if (s->started && s->cvs_handle) {
+			memset(&pkt, 0, sizeof(pkt));
+			q6voice_init_hdr(&pkt.hdr, sizeof(pkt), (u16)s->id,
+					 s->cvs_handle, VSS_ISTREAM_CMD_START_RECORD);
+			pkt.rx_tap_point = dl ? VSS_TAP_POINT_STREAM_END : VSS_TAP_POINT_NONE;
+			pkt.tx_tap_point = ul ? VSS_TAP_POINT_STREAM_END : VSS_TAP_POINT_NONE;
+			pkt.port_id = 0xFFFF;
+			pkt.mode = 0;
+			ret = q6voice_apr_send_sync(&g_cvs, (struct apr_pkt *)&pkt, NULL);
+			if (!ret)
+				s->rec_active = true;
+			pr_info("q6voice: CVS start_record %s ul=%d dl=%d ret=%d status=0x%x\n",
+				s->vsid_name, ul, dl, ret, g_cvs.rsp_status);
+			mutex_unlock(&s->lock);
+			return ret;
+		}
+		mutex_unlock(&s->lock);
+	}
+	return ret;
+}
+
+static void q6voice_stop_record(void)
+{
+	int i;
+
+	for (i = 0; i < Q6VOICE_PATH_COUNT; i++) {
+		struct q6voice_session *s = &g_sessions[i];
+
+		mutex_lock(&s->lock);
+		if (s->rec_active && s->cvs_handle) {
+			q6voice_send_simple(&g_cvs, (u16)s->id, s->cvs_handle,
+					    VSS_ISTREAM_CMD_STOP_RECORD);
+			s->rec_active = false;
+			pr_info("q6voice: CVS stop_record %s\n", s->vsid_name);
+		}
+		mutex_unlock(&s->lock);
+	}
+}
+
+static const struct q6routing_voice_rec_ops q6voice_rec_ops = {
+	.start = q6voice_start_record,
+	.stop = q6voice_stop_record,
+};
 
 /* ---- ASoC FE DAI & PCM ---- */
 
@@ -483,8 +589,10 @@ static void q6voice_dai_shutdown(struct snd_pcm_substream *substream,
 	mutex_lock(&s->lock);
 	if (s->open_count > 0)
 		s->open_count--;
-	if (s->open_count == 0)
+	if (s->open_count == 0) {
+		cancel_delayed_work(&s->reroute_work);
 		q6voice_stop_locked(s);
+	}
 	mutex_unlock(&s->lock);
 }
 
@@ -563,6 +671,10 @@ static int q6voice_rx_mixer_put(struct snd_kcontrol *kcontrol,
 		g_sessions[path].rx_dai_id = -1;
 
 	snd_soc_dapm_mixer_update_power(dapm, kcontrol, val, NULL);
+	if (val && g_sessions[path].started &&
+	    g_sessions[path].rx_dai_id >= 0 && g_sessions[path].tx_dai_id >= 0)
+		mod_delayed_work(system_wq, &g_sessions[path].reroute_work,
+				 msecs_to_jiffies(40));
 	return 1;
 }
 
@@ -594,6 +706,10 @@ static int q6voice_tx_mixer_put(struct snd_kcontrol *kcontrol,
 	q6voice_tx_active = (g_sessions[0].tx_dai_id >= 0 || g_sessions[1].tx_dai_id >= 0);
 
 	snd_soc_dapm_mixer_update_power(dapm, kcontrol, val, NULL);
+	if (val && g_sessions[path].started &&
+	    g_sessions[path].rx_dai_id >= 0 && g_sessions[path].tx_dai_id >= 0)
+		mod_delayed_work(system_wq, &g_sessions[path].reroute_work,
+				 msecs_to_jiffies(40));
 	return 1;
 }
 
@@ -748,7 +864,74 @@ static int q6voice_rx_mute_put(struct snd_kcontrol *kcontrol,
 	return 1;
 }
 
+static u32 g_voc_vsid = 0x11C05000;
+static u32 g_voc_rec_cfg[2] = { 0x11C05000, 0 };
+
+static int q6voice_vsid_info(struct snd_kcontrol *kcontrol,
+			     struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 1;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = 0x7fffffff;
+	return 0;
+}
+
+static int q6voice_vsid_get(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_value *ucontrol)
+{
+	ucontrol->value.integer.value[0] = g_voc_vsid;
+	return 0;
+}
+
+static int q6voice_vsid_put(struct snd_kcontrol *kcontrol,
+			    struct snd_ctl_elem_value *ucontrol)
+{
+	g_voc_vsid = (u32)ucontrol->value.integer.value[0];
+	return 1;
+}
+
+static int q6voice_rec_cfg_info(struct snd_kcontrol *kcontrol,
+				struct snd_ctl_elem_info *uinfo)
+{
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 2;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = 0x7fffffff;
+	return 0;
+}
+
+static int q6voice_rec_cfg_get(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	ucontrol->value.integer.value[0] = g_voc_rec_cfg[0];
+	ucontrol->value.integer.value[1] = g_voc_rec_cfg[1];
+	return 0;
+}
+
+static int q6voice_rec_cfg_put(struct snd_kcontrol *kcontrol,
+			       struct snd_ctl_elem_value *ucontrol)
+{
+	g_voc_rec_cfg[0] = (u32)ucontrol->value.integer.value[0];
+	g_voc_rec_cfg[1] = (u32)ucontrol->value.integer.value[1];
+	return 1;
+}
+
 static const struct snd_kcontrol_new q6voice_controls[] = {
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Voc VSID",
+		.info = q6voice_vsid_info,
+		.get = q6voice_vsid_get,
+		.put = q6voice_vsid_put,
+	},
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Voc Rec Config",
+		.info = q6voice_rec_cfg_info,
+		.get = q6voice_rec_cfg_get,
+		.put = q6voice_rec_cfg_put,
+	},
 	{
 		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
 		.name = "Voice Tx Mute",
@@ -783,8 +966,13 @@ static int q6voice_dai_probe(struct platform_device *pdev)
 {
 	int i;
 
-	for (i = 0; i < Q6VOICE_PATH_COUNT; i++)
+	for (i = 0; i < Q6VOICE_PATH_COUNT; i++) {
 		mutex_init(&g_sessions[i].lock);
+		g_sessions[i].active_rx_port = -1;
+		g_sessions[i].active_tx_port = -1;
+		INIT_DELAYED_WORK(&g_sessions[i].reroute_work, q6voice_reroute_work_fn);
+	}
+	q6routing_register_voice_rec_ops(&q6voice_rec_ops);
 
 	return devm_snd_soc_register_component(&pdev->dev, &q6voice_dai_component,
 					       q6voice_dais, ARRAY_SIZE(q6voice_dais));

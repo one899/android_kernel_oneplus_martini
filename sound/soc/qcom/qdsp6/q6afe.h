@@ -4,6 +4,8 @@
 #define __Q6AFE_H__
 
 #define AFE_PORT_MAX		140
+#define VOICE_RECORD_RX		135
+#define VOICE_RECORD_TX		137
 
 #define MSM_AFE_PORT_TYPE_RX 0
 #define MSM_AFE_PORT_TYPE_TX 1
@@ -248,6 +250,8 @@ struct q6afe_port;
 struct q6afe_port *q6afe_port_get_from_id(struct device *dev, int id);
 int q6afe_port_start(struct q6afe_port *port);
 int q6afe_port_stop(struct q6afe_port *port);
+int q6afe_start_pseudo_port(int port_id);
+int q6afe_stop_pseudo_port(int port_id);
 void q6afe_port_put(struct q6afe_port *port);
 int q6afe_get_port_id(int index);
 void q6afe_usb_port_prepare(struct q6afe_port *port,
