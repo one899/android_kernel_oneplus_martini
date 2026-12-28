@@ -3,7 +3,9 @@
  * Protocol reference: Oplus synaptics_tcm_oncell, copyright 2018-2020 Oplus.
  * No flash update, Android input policy, or vendor userspace ABI is required.
  */
+#include <linux/backlight.h>
 #include <linux/cpufreq.h>
+#include <linux/fb.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
@@ -21,7 +23,7 @@
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
-#include "synaptics-tcm-oncell-protocol.h"
+#include "/root/.cache/colorarchive/martini-618/r418-display/src/drivers/input/touchscreen/synaptics-tcm-oncell-protocol.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/martini_touch.h>
@@ -76,6 +78,15 @@ struct s3908 {
 	bool identified;
 	bool stopping;
 	bool irq_stopped;
+	struct backlight_device *bl;
+	bool lpwg_active;
+	bool dt_down;
+	bool dt_has_first_tap;
+	bool fod_touch_active;
+	unsigned long dt_down_jiffies;
+	unsigned long dt_last_tap_jiffies;
+	u16 dt_down_x, dt_down_y;
+	u16 dt_last_x, dt_last_y;
 };
 
 
@@ -623,14 +634,113 @@ static irqreturn_t s3908_irq(int irq, void *data)
 				     ts->max_x, ts->max_y, contacts);
 	if (ret < 0)
 		goto recover;
-	for (i = 0; i < ret; i++) {
-		struct s3908_contact *c = &contacts[i];
-		bool active = c->classification == 1 || c->classification == 2;
+	bool screen_off = ts->lpwg_active;
+	if (!screen_off) {
+		if (!ts->bl)
+			ts->bl = backlight_device_get_by_name("panel0-backlight");
+		if (ts->bl && (ts->bl->props.brightness <= 1 ||
+			       ts->bl->props.power != FB_BLANK_UNBLANK))
+			screen_off = true;
+	}
+	if (g_tp_double_tap) {
+		if (screen_off) {
+			int active_cnt = 0;
+			u16 fx = 0, fy = 0;
 
-		input_mt_slot(ts->input, c->slot);
-		input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, active);
-		if (active)
-			touchscreen_report_pos(ts->input, &ts->prop, c->x, c->y, true);
+			for (i = 0; i < ret; i++) {
+				if (contacts[i].classification == 1 || contacts[i].classification == 2) {
+					if (active_cnt == 0) {
+						fx = contacts[i].x;
+						fy = contacts[i].y;
+					}
+					active_cnt++;
+				}
+			}
+			if (active_cnt == 1 && !ts->dt_down) {
+				ts->dt_down = true;
+				ts->dt_down_jiffies = jiffies;
+				ts->dt_down_x = fx;
+				ts->dt_down_y = fy;
+			} else if (active_cnt > 1) {
+				ts->dt_down = false;
+				ts->dt_has_first_tap = false;
+			} else if (active_cnt == 0 && ts->dt_down) {
+				ts->dt_down = false;
+				if (time_before_eq(jiffies, ts->dt_down_jiffies + msecs_to_jiffies(300))) {
+					int dx = (int)ts->dt_down_x - (int)ts->dt_last_x;
+					int dy = (int)ts->dt_down_y - (int)ts->dt_last_y;
+					if (dx < 0) dx = -dx;
+					if (dy < 0) dy = -dy;
+					if (ts->dt_has_first_tap &&
+					    time_before_eq(jiffies, ts->dt_last_tap_jiffies + msecs_to_jiffies(600)) &&
+					    dx < 1600 && dy < 1600) {
+						ts->dt_has_first_tap = false;
+						g_tp_last_x = ts->dt_down_x;
+						g_tp_last_y = ts->dt_down_y;
+						pm_wakeup_dev_event(&ts->client->dev, 1000, false);
+						input_report_key(ts->input, KEY_WAKEUP, 1);
+						input_sync(ts->input);
+						input_report_key(ts->input, KEY_WAKEUP, 0);
+						input_sync(ts->input);
+					} else {
+						ts->dt_has_first_tap = true;
+						ts->dt_last_tap_jiffies = jiffies;
+						ts->dt_last_x = ts->dt_down_x;
+						ts->dt_last_y = ts->dt_down_y;
+					}
+				}
+			}
+			/* Fall through to report ABS_MT/SYN_REPORT so goodix_optical_fp FOD hook works while screen off */
+		} else {
+			ts->dt_down = false;
+			ts->dt_has_first_tap = false;
+		}
+	} else {
+		ts->dt_down = false;
+		ts->dt_has_first_tap = false;
+	}
+
+	if (screen_off) {
+		/* r473: Only forward screen-off touches inside FOD optical zone (4320, 17456) r=950 */
+		bool any_fod = false;
+		for (i = 0; i < ret; i++) {
+			struct s3908_contact *c = &contacts[i];
+			bool active = c->classification == 1 || c->classification == 2;
+			if (active) {
+				int dx = (int)c->x - 4320;
+				int dy = (int)c->y - 17456;
+				if ((long)dx * dx + (long)dy * dy <= 950L * 950L)
+					any_fod = true;
+			}
+		}
+		if (!any_fod && !ts->fod_touch_active)
+			goto out;
+		ts->fod_touch_active = any_fod;
+		for (i = 0; i < ret; i++) {
+			struct s3908_contact *c = &contacts[i];
+			bool active = c->classification == 1 || c->classification == 2;
+			if (active) {
+				int dx = (int)c->x - 4320;
+				int dy = (int)c->y - 17456;
+				if ((long)dx * dx + (long)dy * dy > 950L * 950L)
+					active = false;
+			}
+			input_mt_slot(ts->input, c->slot);
+			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, active);
+			if (active)
+				touchscreen_report_pos(ts->input, &ts->prop, c->x, c->y, true);
+		}
+	} else {
+		ts->fod_touch_active = false;
+		for (i = 0; i < ret; i++) {
+			struct s3908_contact *c = &contacts[i];
+			bool active = c->classification == 1 || c->classification == 2;
+
+			input_mt_slot(ts->input, c->slot);
+			input_mt_report_slot_state(ts->input, MT_TOOL_FINGER, active);
+			if (active)
+				touchscreen_report_pos(ts->input, &ts->prop, c->x, c->y, true);
+		}
 	}
 	input_mt_sync_frame(ts->input);
 	input_sync(ts->input);
@@ -666,6 +776,10 @@ static void s3908_cleanup(void *data)
 	mutex_unlock(&ts->lock);
 	proc_remove(ts->proc_dir);
 	ts->proc_dir = NULL;
+	if (ts->bl) {
+		put_device(&ts->bl->dev);
+		ts->bl = NULL;
+	}
 	cancel_work_sync(&ts->recovery);
 	cancel_delayed_work_sync(&ts->boost_release);
 	for (i = 0; i < ARRAY_SIZE(ts->boost_requests); i++) {
@@ -751,6 +865,7 @@ static int s3908_probe(struct i2c_client *client)
 	trace_s3908_probe_stage("init-slots", ret, client->irq, 0, 0, 0, 0);
 	if (ret)
 		return ret;
+	input_set_capability(input, EV_KEY, KEY_WAKEUP);
 	ret = input_register_device(input);
 	trace_s3908_probe_stage("register-input", ret, client->irq, 0, 0, 0, 0);
 	if (ret)
@@ -787,6 +902,19 @@ static int s3908_suspend(struct device *dev)
 {
 	struct s3908 *ts = dev_get_drvdata(dev);
 
+	if (g_tp_double_tap || g_tp_fp_enable) {
+		u8 payload[3] = { 0x01, 0, 0 }; /* allow doze sleep */
+		mutex_lock(&ts->lock);
+		s3908_release_contacts(ts);
+		s3908_command(ts, TCM_SET_DYNAMIC_CONFIG, payload, sizeof(payload));
+		ts->lpwg_active = true;
+		ts->dt_down = false;
+		ts->dt_has_first_tap = false;
+		mutex_unlock(&ts->lock);
+		enable_irq_wake(ts->client->irq);
+		return 0;
+	}
+
 	mutex_lock(&ts->lock);
 	ts->stopping = true;
 	mutex_unlock(&ts->lock);
@@ -803,6 +931,18 @@ static int s3908_resume(struct device *dev)
 {
 	struct s3908 *ts = dev_get_drvdata(dev);
 	int ret;
+
+	if (ts->lpwg_active) {
+		u8 payload[3] = { 0x01, 1, 0 }; /* disable doze sleep */
+		disable_irq_wake(ts->client->irq);
+		mutex_lock(&ts->lock);
+		ts->lpwg_active = false;
+		ts->dt_down = false;
+		ts->dt_has_first_tap = false;
+		s3908_command(ts, TCM_SET_DYNAMIC_CONFIG, payload, sizeof(payload));
+		mutex_unlock(&ts->lock);
+		return 0;
+	}
 
 	mutex_lock(&ts->lock);
 	s3908_reset(ts);
