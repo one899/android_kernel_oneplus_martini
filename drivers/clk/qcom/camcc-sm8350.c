@@ -2603,7 +2603,7 @@ static struct gdsc titan_top_gdsc = {
 		.name = "titan_top_gdsc",
 	},
 	.pwrsts = PWRSTS_OFF_ON,
-	.flags = ALWAYS_ON,
+	.flags = POLL_CFG_GDSCR,
 };
 
 static struct gdsc bps_gdsc = {
@@ -2612,7 +2612,7 @@ static struct gdsc bps_gdsc = {
 		.name = "bps_gdsc",
 	},
 	.pwrsts = PWRSTS_OFF_ON,
-	.flags = ALWAYS_ON,
+	.flags = 0,
 	.parent = &titan_top_gdsc.pd,
 };
 
@@ -2622,7 +2622,7 @@ static struct gdsc ipe_0_gdsc = {
 		.name = "ipe_0_gdsc",
 	},
 	.pwrsts = PWRSTS_OFF_ON,
-	.flags = ALWAYS_ON,
+	.flags = 0,
 	.parent = &titan_top_gdsc.pd,
 };
 
@@ -2632,7 +2632,7 @@ static struct gdsc sbi_gdsc = {
 		.name = "sbi_gdsc",
 	},
 	.pwrsts = PWRSTS_OFF_ON,
-	.flags = ALWAYS_ON,
+	.flags = 0,
 	.parent = &titan_top_gdsc.pd,
 };
 
@@ -2642,7 +2642,7 @@ static struct gdsc ife_0_gdsc = {
 		.name = "ife_0_gdsc",
 	},
 	.pwrsts = PWRSTS_OFF_ON,
-	.flags = ALWAYS_ON,
+	.flags = 0,
 	.parent = &titan_top_gdsc.pd,
 };
 
@@ -2652,7 +2652,7 @@ static struct gdsc ife_1_gdsc = {
 		.name = "ife_1_gdsc",
 	},
 	.pwrsts = PWRSTS_OFF_ON,
-	.flags = ALWAYS_ON,
+	.flags = 0,
 	.parent = &titan_top_gdsc.pd,
 };
 
@@ -2662,7 +2662,7 @@ static struct gdsc ife_2_gdsc = {
 		.name = "ife_2_gdsc",
 	},
 	.pwrsts = PWRSTS_OFF_ON,
-	.flags = ALWAYS_ON,
+	.flags = 0,
 	.parent = &titan_top_gdsc.pd,
 };
 

@@ -1381,11 +1381,37 @@ static int disp_cc_sm8250_probe(struct platform_device *pdev)
 	return ret;
 }
 
+static ssize_t sync_boot_clocks_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	int ret;
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0) {
+		dev_warn(dev, "Martini DISPCC: sync_boot_clocks resume failed: %d\n", ret);
+		return ret;
+	}
+
+	clk_sync_state(dev);
+	pm_runtime_put(dev);
+	dev_info(dev, "Martini DISPCC: synchronized boot clocks via sysfs\n");
+	return count;
+}
+static DEVICE_ATTR_WO(sync_boot_clocks);
+
+static struct attribute *martini_dispcc_attrs[] = {
+	&dev_attr_sync_boot_clocks.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(martini_dispcc);
+
 static struct platform_driver disp_cc_sm8250_driver = {
 	.probe = disp_cc_sm8250_probe,
 	.driver = {
 		.name = "disp_cc-sm8250",
 		.of_match_table = disp_cc_sm8250_match_table,
+		.dev_groups = martini_dispcc_groups,
 	},
 };
 
