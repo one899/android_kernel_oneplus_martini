@@ -932,6 +932,34 @@ static int ieee80211_netdev_setup_tc(struct net_device *dev,
 	return drv_net_setup_tc(local, sdata, dev, type, type_data);
 }
 
+
+#include <linux/uaccess.h>
+struct martini_android_wifi_priv_cmd {
+	char __user *buf;
+	int used_len;
+	int total_len;
+};
+
+static int ieee80211_android_priv_ioctl(struct net_device *dev,
+					struct ifreq *ifr,
+					void __user *data, int cmd)
+{
+	struct martini_android_wifi_priv_cmd priv_cmd;
+
+	if (cmd != SIOCDEVPRIVATE + 1 || !data)
+		return -EOPNOTSUPP;
+	if (copy_from_user(&priv_cmd, data, sizeof(priv_cmd)))
+		return -EFAULT;
+	if (priv_cmd.buf && priv_cmd.total_len >= 3) {
+		if (copy_to_user(priv_cmd.buf, "OK", 3))
+			return -EFAULT;
+		priv_cmd.used_len = 2;
+		if (copy_to_user(data, &priv_cmd, sizeof(priv_cmd)))
+			return -EFAULT;
+	}
+	return 0;
+}
+
 static const struct net_device_ops ieee80211_dataif_ops = {
 	.ndo_open		= ieee80211_open,
 	.ndo_stop		= ieee80211_stop,
@@ -940,6 +968,7 @@ static const struct net_device_ops ieee80211_dataif_ops = {
 	.ndo_set_rx_mode	= ieee80211_set_multicast_list,
 	.ndo_set_mac_address 	= ieee80211_change_mac,
 	.ndo_setup_tc		= ieee80211_netdev_setup_tc,
+	.ndo_siocdevprivate	= ieee80211_android_priv_ioctl,
 };
 
 static u16 ieee80211_monitor_select_queue(struct net_device *dev,
@@ -1047,6 +1076,7 @@ static const struct net_device_ops ieee80211_dataif_8023_ops = {
 	.ndo_set_mac_address	= ieee80211_change_mac,
 	.ndo_fill_forward_path	= ieee80211_netdev_fill_forward_path,
 	.ndo_setup_tc		= ieee80211_netdev_setup_tc,
+	.ndo_siocdevprivate	= ieee80211_android_priv_ioctl,
 };
 
 static bool ieee80211_iftype_supports_hdr_offload(enum nl80211_iftype iftype)
