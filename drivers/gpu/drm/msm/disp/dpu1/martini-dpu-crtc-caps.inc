@@ -67,5 +67,30 @@ static int martini_dpu_add_crtc_caps(struct drm_crtc *crtc, struct dpu_kms *kms)
 	if (!property)
 		return -ENOMEM;
 	drm_object_attach_property(&crtc->base, property, 0);
+
+	{
+		static const char * const dspp_props[] = {
+			"SDE_DSPP_GAMUT_V4",
+			"SDE_DSPP_IGC_V3",
+			"SDE_DSPP_GC_V1",
+			"SDE_DSPP_PA_HSIC_V1",
+			"SDE_DSPP_PA_SIXZONE_V1",
+			"SDE_DSPP_PA_MEMCOL_SKIN_V1",
+			"SDE_DSPP_PA_MEMCOL_SKY_V1",
+			"SDE_DSPP_PA_MEMCOL_FOLIAGE_V1",
+			"SDE_DSPP_PA_MEMCOL_PROT_V1",
+			"SDE_DSPP_VLUT_V1",
+			"SDE_DSPP_PA_DITHER_V1",
+		};
+		int i;
+
+		for (i = 0; i < ARRAY_SIZE(dspp_props); i++) {
+			property = drm_property_create_range(dev, DRM_MODE_PROP_ATOMIC,
+							     dspp_props[i], 0, U64_MAX);
+			if (!property)
+				return -ENOMEM;
+			drm_object_attach_property(&crtc->base, property, 0);
+		}
+	}
 	return 0;
 }

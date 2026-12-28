@@ -835,6 +835,7 @@ struct martini_drm_msm_pcc {
 static struct dpu_hw_pcc_cfg g_martini_pcc_cfg[MARTINI_MAX_CRTCS];
 static bool g_martini_pcc_valid[MARTINI_MAX_CRTCS];
 
+extern void martini_register_sde_pcc_cb(int (*cb)(struct drm_crtc *crtc, struct drm_crtc_state *state, u64 val));
 int martini_sde_set_pcc(struct drm_crtc *crtc, struct drm_crtc_state *state, u64 val);
 int martini_sde_set_pcc(struct drm_crtc *crtc, struct drm_crtc_state *state, u64 val)
 {
@@ -850,8 +851,25 @@ int martini_sde_set_pcc(struct drm_crtc *crtc, struct drm_crtc_state *state, u64
 		return 0;
 	}
 
-	if (copy_from_user(&upcc, u64_to_user_ptr(val), sizeof(upcc)))
-		return -EFAULT;
+	if (val < PAGE_SIZE) {
+		struct drm_property_blob *blob = drm_property_lookup_blob(crtc->dev, val);
+		if (blob) {
+			pr_info_ratelimited("martini_sde_set_pcc: idx=%u blob_id=%llu len=%zu\n", idx, val, blob->length);
+			if (blob->length >= sizeof(upcc)) {
+				memcpy(&upcc, blob->data, sizeof(upcc));
+				drm_property_blob_put(blob);
+			} else {
+				drm_property_blob_put(blob);
+				return 0;
+			}
+		} else {
+			pr_info_ratelimited("martini_sde_set_pcc: idx=%u small val=%llu (no blob)\n", idx, val);
+			return 0;
+		}
+	} else if (copy_from_user(&upcc, u64_to_user_ptr(val), sizeof(upcc))) {
+		pr_info_ratelimited("martini_sde_set_pcc: idx=%u copy_from_user fail val=0x%llx\n", idx, val);
+		return 0;
+	}
 
 	memset(&g_martini_pcc_cfg[idx], 0, sizeof(g_martini_pcc_cfg[idx]));
 	g_martini_pcc_cfg[idx].r.r = upcc.r.r;
@@ -865,6 +883,7 @@ int martini_sde_set_pcc(struct drm_crtc *crtc, struct drm_crtc_state *state, u64
 	g_martini_pcc_cfg[idx].b.b = upcc.b.b;
 	g_martini_pcc_valid[idx] = true;
 	state->color_mgmt_changed = true;
+	pr_info_ratelimited("martini_sde_set_pcc: idx=%u r=%u g=%u b=%u\n", idx, upcc.r.r, upcc.g.g, upcc.b.b);
 	return 0;
 }
 EXPORT_SYMBOL_GPL(martini_sde_set_pcc);
@@ -1834,6 +1853,28 @@ static int dpu_crtc_late_register(struct drm_crtc *crtc)
 	return _dpu_crtc_init_debugfs(crtc);
 }
 
+static int dpu_crtc_atomic_set_property(struct drm_crtc *crtc,
+					struct drm_crtc_state *state,
+					struct drm_property *property,
+					uint64_t val)
+{
+	if (property && !strncmp(property->name, "SDE_DSPP_", 9))
+		return 0;
+	return -EINVAL;
+}
+
+static int dpu_crtc_atomic_get_property(struct drm_crtc *crtc,
+					const struct drm_crtc_state *state,
+					struct drm_property *property,
+					uint64_t *val)
+{
+	if (property && !strncmp(property->name, "SDE_DSPP_", 9)) {
+		*val = 0;
+		return 0;
+	}
+	return -EINVAL;
+}
+
 static const struct drm_crtc_funcs dpu_crtc_funcs = {
 	.set_config = drm_atomic_helper_set_config,
 	.page_flip = drm_atomic_helper_page_flip,
@@ -1848,6 +1889,8 @@ static const struct drm_crtc_funcs dpu_crtc_funcs = {
 	.disable_vblank = msm_crtc_disable_vblank,
 	.get_vblank_timestamp = drm_crtc_vblank_helper_get_vblank_timestamp,
 	.get_vblank_counter = dpu_crtc_get_vblank_counter,
+	.atomic_set_property = dpu_crtc_atomic_set_property,
+	.atomic_get_property = dpu_crtc_atomic_get_property,
 };
 
 static const struct drm_crtc_helper_funcs dpu_crtc_helper_funcs = {
@@ -1912,8 +1955,10 @@ struct drm_crtc *dpu_crtc_init(struct drm_device *dev, struct drm_plane *plane,
 
 	drm_crtc_helper_add(crtc, &dpu_crtc_helper_funcs);
 
-	if (dpu_kms->catalog->dspp_count)
+	if (dpu_kms->catalog->dspp_count) {
 		drm_crtc_enable_color_mgmt(crtc, 0, true, 0);
+		martini_register_sde_pcc_cb(martini_sde_set_pcc);
+	}
 
 	/* save user friendly CRTC name for later */
 	snprintf(dpu_crtc->name, DPU_CRTC_NAME_SIZE, "crtc%u", crtc->base.id);

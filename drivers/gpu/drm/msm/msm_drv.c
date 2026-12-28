@@ -14,6 +14,7 @@
 #include <drm/drm_drv.h>
 #include <drm/drm_file.h>
 #include <drm/drm_ioctl.h>
+#include <drm/drm_framebuffer.h>
 #include <drm/drm_of.h>
 
 #include "msm_drv.h"
@@ -786,6 +787,50 @@ static int msm_ioctl_submitqueue_close(struct drm_device *dev, void *data,
 	return msm_submitqueue_remove(file->driver_priv, id);
 }
 
+
+#ifndef DRM_MSM_RMFB2
+#define DRM_MSM_RMFB2 0x43
+#define DRM_IOCTL_MSM_RMFB2 DRM_IOW(DRM_COMMAND_BASE + DRM_MSM_RMFB2, __u32)
+#endif
+
+static int msm_ioctl_rmfb2(struct drm_device *dev, void *data,
+			   struct drm_file *file)
+{
+	uint32_t *fb_id = data;
+	struct drm_framebuffer *fb, *fbl;
+	bool found = false;
+
+	if (!drm_core_check_feature(dev, DRIVER_MODESET))
+		return -EOPNOTSUPP;
+
+	fb = drm_framebuffer_lookup(dev, file, *fb_id);
+	if (!fb)
+		return -ENOENT;
+
+	mutex_lock(&file->fbs_lock);
+	list_for_each_entry(fbl, &file->fbs, filp_head) {
+		if (fb == fbl) {
+			found = true;
+			break;
+		}
+	}
+	if (!found) {
+		mutex_unlock(&file->fbs_lock);
+		drm_framebuffer_put(fb);
+		return -ENOENT;
+	}
+	list_del_init(&fb->filp_head);
+	mutex_unlock(&file->fbs_lock);
+
+	/* Pure closefb semantics: drop file->fbs ref and our lookup ref.
+	 * Active scanout plane holds its own ref and frees FB on next swap.
+	 */
+	drm_framebuffer_put(fb);
+	drm_framebuffer_put(fb);
+
+	return 0;
+}
+
 static const struct drm_ioctl_desc msm_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(MSM_GET_PARAM,    msm_ioctl_get_param,    DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_SET_PARAM,    msm_ioctl_set_param,    DRM_RENDER_ALLOW),
@@ -800,6 +845,7 @@ static const struct drm_ioctl_desc msm_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(MSM_SUBMITQUEUE_CLOSE, msm_ioctl_submitqueue_close, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_SUBMITQUEUE_QUERY, msm_ioctl_submitqueue_query, DRM_RENDER_ALLOW),
 	DRM_IOCTL_DEF_DRV(MSM_VM_BIND,      msm_ioctl_vm_bind,      DRM_RENDER_ALLOW),
+	DRM_IOCTL_DEF_DRV(MSM_RMFB2,        msm_ioctl_rmfb2,        0),
 };
 
 static void msm_show_fdinfo(struct drm_printer *p, struct drm_file *file)

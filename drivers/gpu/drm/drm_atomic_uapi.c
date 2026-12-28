@@ -394,8 +394,23 @@ static s32 __user *get_out_fence_for_connector(struct drm_atomic_state *state,
 }
 
 /* These names are only exposed by the Martini DPU/DSI drivers. */
-extern int __weak martini_sde_set_pcc(struct drm_crtc *crtc, struct drm_crtc_state *state, u64 val);
-int __weak martini_sde_set_pcc(struct drm_crtc *crtc, struct drm_crtc_state *state, u64 val) { return 0; }
+typedef int (*martini_sde_pcc_fn_t)(struct drm_crtc *crtc, struct drm_crtc_state *state, u64 val);
+static martini_sde_pcc_fn_t g_martini_sde_pcc_cb;
+void martini_register_sde_pcc_cb(martini_sde_pcc_fn_t cb);
+void martini_register_sde_pcc_cb(martini_sde_pcc_fn_t cb)
+{
+	WRITE_ONCE(g_martini_sde_pcc_cb, cb);
+}
+EXPORT_SYMBOL_GPL(martini_register_sde_pcc_cb);
+
+static int martini_sde_set_pcc(struct drm_crtc *crtc, struct drm_crtc_state *state, u64 val)
+{
+	martini_sde_pcc_fn_t cb = READ_ONCE(g_martini_sde_pcc_cb);
+
+	if (cb)
+		return cb(crtc, state, val);
+	return 0;
+}
 
 static bool martini_sde_property(struct drm_property *property, const char *name)
 {

@@ -343,9 +343,23 @@ int msm_kms_pm_prepare(struct device *dev)
 {
 	struct msm_drm_private *priv = dev_get_drvdata(dev);
 	struct drm_device *ddev = priv ? priv->dev : NULL;
+	struct drm_crtc *crtc;
+	bool any_active = false;
 
-	if (!priv || !priv->kms)
+	if (!priv || !priv->kms || !ddev)
 		return 0;
+
+	drm_for_each_crtc(crtc, ddev) {
+		if (crtc->state && crtc->state->active) {
+			any_active = true;
+			break;
+		}
+	}
+
+	if (!any_active) {
+		ddev->mode_config.suspend_state = NULL;
+		return 0;
+	}
 
 	return drm_mode_config_helper_suspend(ddev);
 }
@@ -355,7 +369,10 @@ void msm_kms_pm_complete(struct device *dev)
 	struct msm_drm_private *priv = dev_get_drvdata(dev);
 	struct drm_device *ddev = priv ? priv->dev : NULL;
 
-	if (!priv || !priv->kms)
+	if (!priv || !priv->kms || !ddev)
+		return;
+
+	if (!ddev->mode_config.suspend_state)
 		return;
 
 	drm_mode_config_helper_resume(ddev);
