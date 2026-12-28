@@ -260,7 +260,7 @@ endmenu
 
 
 menuconfig SPECTRA_CAMERA
-	bool "Qualcomm Spectra 580 Camera Support (OnePlus 9RT)"
+	tristate "Qualcomm Spectra 580 Camera Support (OnePlus 9RT)"
 	depends on MEDIA_SUPPORT && VIDEO_DEV && MEDIA_CONTROLLER
 	help
 	  Qualcomm Spectra 580 camera subsystem ported from vendor 5.4.

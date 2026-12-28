@@ -1233,8 +1233,16 @@ int msm_cvp_comm_suspend(int core_id)
 	}
 
 	rc = call_hfi_op(hdev, suspend, hdev->hfi_device_data);
-	if (rc)
-		dprintk(CVP_WARN, "Failed to suspend\n");
+	if (rc == -ENOTSUPP && core->resources.never_unload_fw &&
+	    !core->resources.sw_power_collapsible) {
+		/* The PM callback permits firmware retention on this platform. */
+		pr_info_ratelimited("CVP_POWER: retained on suspend rc=%d state=%d has_sessions=%d\n",
+				    rc, READ_ONCE(core->state),
+				    !list_empty(&core->instances));
+	} else if (rc) {
+		pr_warn_ratelimited("CVP_POWER: HFI suspend failed rc=%d core=%d\n",
+				    rc, core_id);
+	}
 
 	return rc;
 }

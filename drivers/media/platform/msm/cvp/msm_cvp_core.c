@@ -5,6 +5,7 @@
 
 #include <linux/dma-direction.h>
 #include <linux/interconnect.h>
+#include <dt-bindings/interconnect/qcom,icc.h>
 #include <linux/of.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -136,9 +137,10 @@ static void __deinit_session_queue(struct msm_cvp_inst *inst)
 }
 
 /*
- * Keep the firmware and its command queues resident. Only change the DDR
- * path at the empty-list boundary. Each active bandwidth update owns an
- * instance reference, so the final put also waits for those votes to finish.
+ * Keep EVASS and its queues resident. Even a minimum DDR vote in the
+ * sleep bucket sets the ACV enable bit on SM8350. With no sessions,
+ * keep the floor for active and wake only. Restore the full vote before
+ * publishing the first instance. The final put drains bandwidth users.
  */
 static int cvp_resident_ddr_vote(struct msm_cvp_core *core, bool active)
 {
@@ -146,7 +148,10 @@ static int cvp_resident_ddr_vote(struct msm_cvp_core *core, bool active)
 	unsigned int i;
 
 	lockdep_assert_held(&core->lock);
-	if (core->state != CVP_CORE_INIT_DONE || !list_empty(&core->instances) ||
+	if (core->state != CVP_CORE_INIT_DONE &&
+	    !(active && core->state == CVP_CORE_UNINIT))
+		return 0;
+	if (!list_empty(&core->instances) ||
 	    !core->resources.never_unload_fw ||
 	    !of_machine_is_compatible("oneplus,martini"))
 		return 0;
@@ -158,6 +163,9 @@ static int cvp_resident_ddr_vote(struct msm_cvp_core *core, bool active)
 
 		if (!bus->name || strcmp(bus->name, "cvp-ddr"))
 			continue;
+		/* A cold start acquires the path later. SSR can retain it. */
+		if (!bus->client && core->state == CVP_CORE_UNINIT)
+			return 0;
 		if (IS_ERR_OR_NULL(bus->client))
 			return -ENODEV;
 
@@ -165,12 +173,24 @@ static int cvp_resident_ddr_vote(struct msm_cvp_core *core, bool active)
 		bw = bus->range[0];
 		if (active)
 			bw = max(bw, bus->range[1] / 100);
+		icc_set_tag(bus->client, active ? QCOM_ICC_TAG_ALWAYS :
+			    QCOM_ICC_TAG_ACTIVE_ONLY);
 		ret = icc_set_bw(bus->client, bw, 0);
-		if (ret)
-			pr_warn_ratelimited("CVP_POWER: resident DDR vote failed %d\n", ret);
-		else
-			pr_info_ratelimited("CVP_POWER: resident DDR active=%d bw=%u\n",
-					    active, bw);
+		if (ret) {
+			/* The interconnect core restores bandwidth but not tags. */
+			icc_set_tag(bus->client, QCOM_ICC_TAG_ALWAYS);
+			pr_warn_ratelimited("CVP_POWER: DDR vote active=%d ret=%d\n",
+					    active, ret);
+			bw = max(bus->range[0], bus->range[1] / 100);
+			ret = icc_set_bw(bus->client, bw, 0);
+			if (ret)
+				pr_warn_ratelimited("CVP_POWER: DDR fallback failed: %d\n",
+						    ret);
+		} else {
+			pr_info_ratelimited("CVP_POWER: resident DDR active=%d bw=%u tag=%u\n",
+					    active, bw, active ? QCOM_ICC_TAG_ALWAYS :
+					    QCOM_ICC_TAG_ACTIVE_ONLY);
+		}
 		return ret;
 	}
 	return 0;

@@ -621,4 +621,7 @@ static void __exit msm_cvp_exit(void)
 module_init(msm_cvp_init);
 module_exit(msm_cvp_exit);
 
+MODULE_SOFTDEP("pre: videocc_sm8350");
+MODULE_DESCRIPTION("Qualcomm MSM CVP driver");
+MODULE_IMPORT_NS("DMA_BUF");
 MODULE_LICENSE("GPL v2");
