@@ -148,6 +148,9 @@ struct msm_dsi_host {
 	struct completion video_comp;
 	struct mutex dev_mutex;
 	struct mutex cmd_mutex;
+	struct mutex martini_panel_mutex;
+	struct drm_panel *martini_panel;
+	const struct martini_dsi_panel_ops *martini_panel_ops;
 	spinlock_t intr_lock; /* Protect interrupt ctrl register */
 
 	struct completion martini_mdp_done;
@@ -1565,8 +1568,6 @@ static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
 				const struct mipi_dsi_msg *msg)
 {
 	int len, ret;
-	int bllp_len = msm_host->mode->hdisplay *
-			mipi_dsi_pixel_format_to_bpp(msm_host->format) / 8;
 
 	len = dsi_cmd_dma_add(msm_host, msg, 0, true);
 	if (len < 0) {
@@ -1585,10 +1586,18 @@ static int dsi_cmds2buf_tx(struct msm_dsi_host *msm_host,
 	 * actively streaming, we need to check more carefully if the
 	 * command can be fit into one BLLP.
 	 */
-	if ((msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) && (len > bllp_len)) {
-		pr_err("%s: cmd cannot fit into BLLP period, len=%d\n",
-			__func__, len);
-		return -EINVAL;
+	if (msm_host->mode_flags & MIPI_DSI_MODE_VIDEO) {
+		int bllp_len;
+
+		if (!msm_host->mode)
+			return -EINVAL;
+		bllp_len = msm_host->mode->hdisplay *
+			   mipi_dsi_pixel_format_to_bpp(msm_host->format) / 8;
+		if (len > bllp_len) {
+			pr_err("%s: cmd cannot fit into BLLP period, len=%d\n",
+			       __func__, len);
+			return -EINVAL;
+		}
 	}
 
 	ret = dsi_cmd_dma_tx(msm_host, len, false);
@@ -2026,6 +2035,92 @@ static const struct mipi_dsi_host_ops dsi_host_ops = {
 };
 
 /*
+ * The panel imports this host interface. Calls in the opposite direction use
+ * registered callbacks, so MSM never imports a panel module symbol. Removing
+ * a panel waits for the active callback before clearing its private state.
+ * Callers must not hold panel or command locks while unregistering.
+ */
+int msm_dsi_martini_register_panel(struct mipi_dsi_host *host, struct drm_panel *panel,
+				 const struct martini_dsi_panel_ops *ops)
+{
+	struct msm_dsi_host *msm_host;
+	int ret = 0;
+
+	if (!host || host->ops != &dsi_host_ops ||
+	    !of_machine_is_compatible("oneplus,martini"))
+		return -EOPNOTSUPP;
+	if (!panel || !ops || !ops->set_refresh)
+		return -EINVAL;
+
+	msm_host = to_msm_dsi_host(host);
+	mutex_lock(&msm_host->martini_panel_mutex);
+	if (msm_host->martini_panel) {
+		ret = -EBUSY;
+	} else {
+		msm_host->martini_panel = panel;
+		msm_host->martini_panel_ops = ops;
+	}
+	mutex_unlock(&msm_host->martini_panel_mutex);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(msm_dsi_martini_register_panel);
+
+void msm_dsi_martini_unregister_panel(struct mipi_dsi_host *host, struct drm_panel *panel)
+{
+	struct msm_dsi_host *msm_host;
+
+	if (!host || host->ops != &dsi_host_ops)
+		return;
+	msm_host = to_msm_dsi_host(host);
+	mutex_lock(&msm_host->martini_panel_mutex);
+	if (msm_host->martini_panel == panel) {
+		msm_host->martini_panel = NULL;
+		msm_host->martini_panel_ops = NULL;
+	}
+	mutex_unlock(&msm_host->martini_panel_mutex);
+}
+EXPORT_SYMBOL_GPL(msm_dsi_martini_unregister_panel);
+
+int msm_dsi_host_martini_set_refresh(struct mipi_dsi_host *host, bool enabled)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	int ret = -ENODEV;
+
+	mutex_lock(&msm_host->martini_panel_mutex);
+	if (msm_host->martini_panel_ops)
+		ret = msm_host->martini_panel_ops->set_refresh(msm_host->martini_panel, enabled);
+	mutex_unlock(&msm_host->martini_panel_mutex);
+	return ret;
+}
+
+bool msm_dsi_host_martini_frame_pending(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	const struct martini_dsi_panel_ops *ops;
+	bool pending = false;
+
+	mutex_lock(&msm_host->martini_panel_mutex);
+	ops = msm_host->martini_panel_ops;
+	if (ops && ops->frame_pending)
+		pending = ops->frame_pending(msm_host->martini_panel);
+	mutex_unlock(&msm_host->martini_panel_mutex);
+	return pending;
+}
+
+void msm_dsi_host_martini_frame_done(struct mipi_dsi_host *host)
+{
+	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	const struct martini_dsi_panel_ops *ops;
+
+	mutex_lock(&msm_host->martini_panel_mutex);
+	ops = msm_host->martini_panel_ops;
+	if (ops && ops->frame_done)
+		ops->frame_done(msm_host->martini_panel);
+	mutex_unlock(&msm_host->martini_panel_mutex);
+}
+
+
+/*
  * Vendor LP command groups delimit a single DMA transfer with the final
  * packet bit. Keep all writes in the group together while excluding a DPU
  * kickoff or DSI recovery. The panel owns any delay after the group.
@@ -2052,13 +2147,21 @@ int msm_dsi_martini_transfer_lp_group(struct mipi_dsi_host *host,
 
 	mutex_lock(&msm_host->cmd_mutex);
 	if (!msm_host->power_on || !msm_host->enabled) {
+		dev_warn_ratelimited(&msm_host->pdev->dev,
+				     "martini_dsi_sync: LP rejected power=%d enabled=%d\n",
+				     msm_host->power_on, msm_host->enabled);
 		ret = -ENODEV;
 		goto unlock;
 	}
 
 	ret = dsi_martini_wait_mdp_idle(msm_host);
-	if (ret)
+	if (ret) {
+		dev_warn_ratelimited(&msm_host->pdev->dev,
+				     "martini_dsi_sync: LP count=%u wait failed ret=%d status=%#x pending=%d\n",
+				     count, ret, dsi_read(msm_host, REG_DSI_STATUS0),
+				     READ_ONCE(msm_host->martini_mdp_pending));
 		goto unlock;
+	}
 
 	for (i = 0; i < count; i++) {
 		if ((msgs[i].type != MIPI_DSI_DCS_LONG_WRITE &&
@@ -2080,6 +2183,12 @@ int msm_dsi_martini_transfer_lp_group(struct mipi_dsi_host *host,
 		goto unlock;
 	dsi_set_tx_power_mode(1, msm_host);
 	ret = dsi_cmd_dma_tx(msm_host, len, true);
+	if (ret != len)
+		dev_warn_ratelimited(&msm_host->pdev->dev,
+				     "martini_dsi_sync: LP cmd=%#x count=%u DMA ret=%d len=%d isr=%#x status=%#x\n",
+				     *(const u8 *)msgs[0].tx_buf, count, ret, len,
+				     dsi_read(msm_host, REG_DSI_INTR_CTRL),
+				     dsi_read(msm_host, REG_DSI_STATUS0));
 	msm_dsi_host_xfer_restore(host, &msgs[0]);
 	if (ret >= 0)
 		ret = ret == len ? 0 : -EIO;
@@ -2379,6 +2488,7 @@ int msm_dsi_host_init(struct msm_dsi *msm_dsi)
 	init_completion(&msm_host->martini_mdp_done);
 	mutex_init(&msm_host->dev_mutex);
 	mutex_init(&msm_host->cmd_mutex);
+	mutex_init(&msm_host->martini_panel_mutex);
 	spin_lock_init(&msm_host->intr_lock);
 
 	/* setup workqueue */
@@ -2404,6 +2514,7 @@ void msm_dsi_host_destroy(struct mipi_dsi_host *host)
 		msm_host->workqueue = NULL;
 	}
 
+	mutex_destroy(&msm_host->martini_panel_mutex);
 	mutex_destroy(&msm_host->cmd_mutex);
 	mutex_destroy(&msm_host->dev_mutex);
 
@@ -2910,17 +3021,21 @@ int msm_dsi_host_set_display_mode(struct mipi_dsi_host *host,
 				  const struct drm_display_mode *mode)
 {
 	struct msm_dsi_host *msm_host = to_msm_dsi_host(host);
+	struct drm_display_mode *next, *old;
 
-	if (msm_host->mode) {
-		drm_mode_destroy(msm_host->dev, msm_host->mode);
-		msm_host->mode = NULL;
-	}
-
-	msm_host->mode = drm_mode_duplicate(msm_host->dev, mode);
-	if (!msm_host->mode) {
+	next = drm_mode_duplicate(msm_host->dev, mode);
+	if (!next) {
 		pr_err("%s: cannot duplicate mode\n", __func__);
 		return -ENOMEM;
 	}
+
+	/* A live mode switch may race with a panel transfer. */
+	mutex_lock(&msm_host->cmd_mutex);
+	old = msm_host->mode;
+	msm_host->mode = next;
+	mutex_unlock(&msm_host->cmd_mutex);
+	if (old)
+		drm_mode_destroy(msm_host->dev, old);
 
 	return 0;
 }

@@ -12,7 +12,6 @@
 #include "msm_kms.h"
 #include "dsi.h"
 
-int ams662zs01_set_refresh_120(struct device_node *node, bool enabled);
 
 #define DSI_CLOCK_MASTER	DSI_0
 #define DSI_CLOCK_SLAVE		DSI_1
@@ -404,17 +403,11 @@ static void dsi_mgr_bridge_mode_set(struct drm_bridge *bridge,
 		return;
 
 	if (id == DSI_0 && of_machine_is_compatible("oneplus,martini")) {
-		struct device_node *panel_node;
-		int ret;
+		int ret = msm_dsi_host_martini_set_refresh(host,
+							 drm_mode_vrefresh(adjusted_mode) == 120);
 
-		panel_node = of_graph_get_remote_node(msm_dsi->pdev->dev.of_node, 1, 0);
-		if (panel_node) {
-			ret = ams662zs01_set_refresh_120(panel_node,
-					      drm_mode_vrefresh(adjusted_mode) == 120);
-			of_node_put(panel_node);
-			if (ret)
-				DRM_ERROR("panel refresh command failed: %d\n", ret);
-		}
+		if (ret)
+			DRM_ERROR("panel refresh command failed: %d\n", ret);
 	}
 	msm_dsi_host_set_display_mode(host, adjusted_mode);
 	if (is_bonded_dsi && other_dsi)

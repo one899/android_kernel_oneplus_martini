@@ -138,7 +138,9 @@ struct ams662zs01 {
 	struct drm_dsc_config dsc;
 	bool supports_120hz;
 	bool refresh_120hz;
+	bool refresh_pending;
 	bool in_aod;
+	bool aod_exit_pending;
 	bool fod_hbm_active;
 	u32 aod_light_mode;
 	struct gpio_desc *reset_gpio;
@@ -160,6 +162,8 @@ struct ams662zs01 {
  * oplus builds, so the pm8350b AMOLED AB/IBB regulators are not involved and
  * need no driver here.
  */
+static const struct martini_dsi_panel_ops ams662zs01_runtime_ops;
+
 static const struct regulator_bulk_data ams662zs01_supplies[] = {
 	{ .supply = "vddio" },
 	{ .supply = "vdd" },
@@ -367,6 +371,7 @@ static int ams662zs01_enable(struct drm_panel *panel)
 
 	mutex_lock(&ctx->bl_lock);
 	ctx->brightness_range = AMS662ZS01_RANGE_NORMAL;
+	ctx->refresh_pending = false;
 	ctx->bl_ready = true;
 	ctx->need_display_on = true;
 	ctx->readback_index = 0;
@@ -383,6 +388,8 @@ static int ams662zs01_disable(struct drm_panel *panel)
 
 	mutex_lock(&ctx->bl_lock);
 	ctx->bl_ready = false;
+	ctx->in_aod = false;
+	ctx->aod_exit_pending = false;
 	martini_lcd_power_status(0);
 	mutex_unlock(&ctx->bl_lock);
 	cancel_delayed_work_sync(&ctx->readback_work);
@@ -395,11 +402,21 @@ static int ams662zs01_disable(struct drm_panel *panel)
 	ams662zs01_lock(&dsi_ctx);
 
 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
-	mipi_dsi_msleep(&dsi_ctx, 11);
+	msleep(11);
 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
-	mipi_dsi_msleep(&dsi_ctx, 121);
+	msleep(121);
 
-	return dsi_ctx.accum_err;
+	/*
+	 * A timed out transfer may still have reached the panel. Honour the
+	 * sleep delays even on error. Unprepare asserts reset and cuts VOUT,
+	 * so DRM must run enable and restore the backlight on the next wake.
+	 */
+	if (dsi_ctx.accum_err)
+		dev_warn_ratelimited(&ctx->dsi->dev,
+				     "AMS662ZS01 display off failed: %d, resetting in unprepare\n",
+				     dsi_ctx.accum_err);
+
+	return 0;
 }
 
 static int ams662zs01_unprepare(struct drm_panel *panel)
@@ -483,6 +500,8 @@ static int ams662zs01_write_brightness(struct mipi_dsi_device *dsi, u16 level)
 	return ret;
 }
 
+static int ams662zs01_exit_aod_locked(struct ams662zs01 *ctx);
+
 static int ams662zs01_bl_update_status(struct backlight_device *bl)
 {
 	struct mipi_dsi_device *dsi = bl_get_data(bl);
@@ -506,11 +525,44 @@ static int ams662zs01_bl_update_status(struct backlight_device *bl)
 		if (!ctx->in_aod)
 			martini_lcd_power_status(2);
 	}
+	/* An ON request can arrive before the DSI link has resumed. */
+	if (ctx->aod_exit_pending && brightness && !ctx->fod_hbm_active) {
+		ret = ams662zs01_exit_aod_locked(ctx);
+		if (ret)
+			goto out;
+		martini_lcd_power_status(2);
+	}
 	if (ctx->in_aod && !ctx->fod_hbm_active) {
 		ret = ams662zs01_apply_aod_locked(dsi, ctx);
 		dev_info_ratelimited(&dsi->dev,
 			"AMS662ZS01 AOD active (light_mode=%u), skip normal bl=%u ret=%d\n",
 			ctx->aod_light_mode, brightness, ret);
+		goto out;
+	}
+	if (ctx->fod_hbm_active) {
+		if (!brightness) {
+			if (ctx->brightness_range != AMS662ZS01_RANGE_NORMAL) {
+				ams662zs01_hbm_switch(dsi, false);
+				ctx->brightness_range = AMS662ZS01_RANGE_NORMAL;
+			}
+			ret = ams662zs01_write_brightness(dsi, 0);
+			goto out;
+		}
+		if (ctx->brightness_range != AMS662ZS01_RANGE_HIGH) {
+			ret = ams662zs01_hbm_switch(dsi, true);
+			if (ret) {
+				ctx->brightness_range = AMS662ZS01_RANGE_UNKNOWN;
+				dev_err_ratelimited(&dsi->dev,
+					"AMS662ZS01 FOD HBM arm failed (bl=%u): %d\n",
+					brightness, ret);
+				goto out;
+			}
+			ctx->brightness_range = AMS662ZS01_RANGE_HIGH;
+			dev_info_ratelimited(&dsi->dev,
+				"AMS662ZS01 FOD HBM armed: first=%d bl=%u\n",
+				first_light, brightness);
+		}
+		martini_lcd_brightness_changed(brightness);
 		goto out;
 	}
 	if (ctx->stock_hbm) {
@@ -618,8 +670,6 @@ static int ams662zs01_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(dev, PTR_ERR(ctx->panel.backlight),
 				     "Failed to create backlight\n");
 
-	drm_panel_add(&ctx->panel);
-
 	/*
 	 * DSC 1.1, two 540x30 slices per line, 8 bpc, 8 bpp -- 3:1 against the
 	 * 24 bpp source. The panel has no uncompressed mode.
@@ -634,8 +684,15 @@ static int ams662zs01_probe(struct mipi_dsi_device *dsi)
 	ctx->dsc.bits_per_pixel = 8 << 4; /* 4 fractional bits */
 	ctx->dsc.block_pred_enable = true;
 
+	/* Register before attach can bind MSM and start the first modeset. */
+	ret = msm_dsi_martini_register_panel(dsi->host, &ctx->panel,
+					     &ams662zs01_runtime_ops);
+	if (ret && ret != -EOPNOTSUPP)
+		return dev_err_probe(dev, ret, "Failed to register panel callbacks\n");
+	drm_panel_add(&ctx->panel);
 	ret = mipi_dsi_attach(dsi);
 	if (ret < 0) {
+		msm_dsi_martini_unregister_panel(dsi->host, &ctx->panel);
 		drm_panel_remove(&ctx->panel);
 		return dev_err_probe(dev, ret, "Failed to attach to DSI host\n");
 	}
@@ -649,6 +706,7 @@ static void ams662zs01_remove(struct mipi_dsi_device *dsi)
 	struct ams662zs01 *ctx = mipi_dsi_get_drvdata(dsi);
 	int ret;
 
+	msm_dsi_martini_unregister_panel(dsi->host, &ctx->panel);
 	cancel_delayed_work_sync(&ctx->readback_work);
 	ret = mipi_dsi_detach(dsi);
 	if (ret < 0)
@@ -949,6 +1007,34 @@ static int ams662zs01_apply_aod_locked(struct mipi_dsi_device *dsi,
 					 ARRAY_SIZE(ams662zs01_aod_high_cmds));
 }
 
+static int ams662zs01_exit_aod_locked(struct ams662zs01 *ctx)
+{
+	struct mipi_dsi_device *dsi = ctx->dsi;
+	int ret;
+
+	lockdep_assert_held(&ctx->bl_lock);
+	ret = ams662zs01_send_dcs_table(dsi, ams662zs01_nolp_cmds,
+					ARRAY_SIZE(ams662zs01_nolp_cmds));
+	ctx->aod_exit_pending = !!ret;
+	if (ret) {
+		dev_warn_ratelimited(&dsi->dev, "AMS662ZS01 AOD exit failed: %d\n", ret);
+		return ret;
+	}
+
+	ctx->in_aod = false;
+	ctx->brightness_range = AMS662ZS01_RANGE_NORMAL;
+	/* NOLP resets the scan rate to 60 Hz. Always continue to brightness. */
+	ctx->refresh_pending = false;
+	if (ctx->refresh_120hz) {
+		ret = ams662zs01_apply_refresh_locked(dsi, ctx);
+		ctx->refresh_pending = !!ret;
+		if (ret)
+			dev_warn_ratelimited(&dsi->dev,
+					     "AMS662ZS01 AOD refresh failed: %d\n", ret);
+	}
+	return 0;
+}
+
 int ams662zs01_set_aod_light_mode(u32 mode);
 int ams662zs01_set_aod_light_mode(u32 mode)
 {
@@ -994,34 +1080,44 @@ int ams662zs01_set_power_status(int status)
 	mutex_lock(&ctx->bl_lock);
 	if (status == 1 || status == 3) {
 		/* OPLUS_DISPLAY_POWER_DOZE (1) or DOZE_SUSPEND (3) */
-		bool entering = !ctx->in_aod;
+		bool entering = !ctx->in_aod || ctx->aod_exit_pending;
 
+		ctx->aod_exit_pending = false;
 		ctx->in_aod = true;
 		if (entering && ctx->bl_ready && !ctx->fod_hbm_active && !ctx->need_display_on)
 			ret = ams662zs01_apply_aod_locked(dsi, ctx);
 	} else if (status == 2) {
 		/* OPLUS_DISPLAY_POWER_ON (2) */
-		if (ctx->in_aod) {
+		if (!ctx->bl_ready || ctx->fod_hbm_active) {
+			/* A full enable or the fingerprint path owns the transition. */
 			ctx->in_aod = false;
-			if (ctx->bl_ready && !ctx->fod_hbm_active) {
-				ret = ams662zs01_send_dcs_table(dsi, ams662zs01_nolp_cmds,
-								ARRAY_SIZE(ams662zs01_nolp_cmds));
-				ctx->brightness_range = AMS662ZS01_RANGE_NORMAL;
-				/* Exiting Samsung AOD resets DDIC scan rate to 60 Hz; restore 120 Hz immediately! */
-				if (!ret && ctx->refresh_120hz)
-					ams662zs01_apply_refresh_locked(dsi, ctx);
-				if (!ret && ctx->panel.backlight) {
-					u16 bl = backlight_get_brightness(ctx->panel.backlight);
-					if (ctx->stock_hbm && bl > AMS662ZS01_NORMAL_MAX_BRIGHTNESS) {
-						if (!ams662zs01_hbm_switch(dsi, true))
-							ctx->brightness_range = AMS662ZS01_RANGE_HIGH;
+			ctx->aod_exit_pending = false;
+		} else if (ctx->in_aod) {
+			ret = ams662zs01_exit_aod_locked(ctx);
+			if (!ret && ctx->panel.backlight) {
+				u16 bl = backlight_get_brightness(ctx->panel.backlight);
+				int err;
+
+				if (ctx->stock_hbm && bl > AMS662ZS01_NORMAL_MAX_BRIGHTNESS) {
+					err = ams662zs01_hbm_switch(dsi, true);
+					if (err) {
+						ctx->brightness_range = AMS662ZS01_RANGE_UNKNOWN;
+						bl = AMS662ZS01_NORMAL_MAX_BRIGHTNESS;
+						dev_warn_ratelimited(&dsi->dev,
+							"AMS662ZS01 AOD HBM failed: %d\n", err);
+					} else {
+						ctx->brightness_range = AMS662ZS01_RANGE_HIGH;
 					}
-					ams662zs01_write_brightness(dsi, bl);
 				}
+				err = ams662zs01_write_brightness(dsi, bl);
+				if (err)
+					dev_warn_ratelimited(&dsi->dev,
+						"AMS662ZS01 AOD brightness failed: %d\n", err);
 			}
 		}
 	} else if (status == 0) {
 		/* OPLUS_DISPLAY_POWER_OFF (0) */
+		ctx->aod_exit_pending = false;
 		ctx->in_aod = false;
 	}
 	if (!ret)
@@ -1051,30 +1147,50 @@ int ams662zs01_set_hbm(bool on)
 
 	mutex_lock(&ctx->bl_lock);
 	ctx->fod_hbm_active = on;
-	if (ctx->bl_ready) {
-		if (on && ctx->in_aod)
-			ams662zs01_send_dcs_table(dsi, ams662zs01_nolp_cmds,
-						  ARRAY_SIZE(ams662zs01_nolp_cmds));
-		ret = ams662zs01_hbm_switch(dsi, on);
-		if (!ret) {
-			ctx->brightness_range = on ? AMS662ZS01_RANGE_HIGH :
-						     AMS662ZS01_RANGE_NORMAL;
-			if (!on) {
-				if (ctx->in_aod) {
-					ams662zs01_apply_aod_locked(dsi, ctx);
-				} else {
-					if (ctx->refresh_120hz)
-						ams662zs01_apply_refresh_locked(dsi, ctx);
-					if (ctx->panel.backlight) {
-						u16 bl = backlight_get_brightness(ctx->panel.backlight);
-						ams662zs01_write_brightness(dsi, bl);
-					}
-				}
+	if (ctx->bl_ready && !ctx->need_display_on) {
+		u16 bl = ctx->panel.backlight ?
+			backlight_get_brightness(ctx->panel.backlight) : 0;
+
+		if (on) {
+			if (ctx->in_aod)
+				ams662zs01_send_dcs_table(dsi, ams662zs01_nolp_cmds,
+							  ARRAY_SIZE(ams662zs01_nolp_cmds));
+			if (bl > 0 && ctx->brightness_range != AMS662ZS01_RANGE_HIGH) {
+				ret = ams662zs01_hbm_switch(dsi, true);
+				if (!ret)
+					ctx->brightness_range = AMS662ZS01_RANGE_HIGH;
+			}
+		} else if (ctx->in_aod) {
+			if (ctx->brightness_range != AMS662ZS01_RANGE_NORMAL) {
+				ret = ams662zs01_hbm_switch(dsi, false);
+				if (!ret)
+					ctx->brightness_range = AMS662ZS01_RANGE_NORMAL;
+			}
+			if (!ret)
+				ams662zs01_apply_aod_locked(dsi, ctx);
+		} else if (ctx->stock_hbm && bl > AMS662ZS01_NORMAL_MAX_BRIGHTNESS) {
+			if (ctx->brightness_range != AMS662ZS01_RANGE_HIGH) {
+				ret = ams662zs01_hbm_switch(dsi, true);
+				if (!ret)
+					ctx->brightness_range = AMS662ZS01_RANGE_HIGH;
+			}
+			if (!ret)
+				ams662zs01_write_brightness(dsi, bl);
+		} else {
+			if (ctx->brightness_range != AMS662ZS01_RANGE_NORMAL) {
+				ret = ams662zs01_hbm_switch(dsi, false);
+				if (!ret)
+					ctx->brightness_range = AMS662ZS01_RANGE_NORMAL;
+			}
+			if (!ret) {
+				if (ctx->refresh_120hz)
+					ams662zs01_apply_refresh_locked(dsi, ctx);
+				ams662zs01_write_brightness(dsi, bl);
 			}
 		}
 	}
-	dev_info(&dsi->dev, "AMS662ZS01 FOD hbm=%d in_aod=%d ready=%d ret=%d\n",
-		 on, ctx->in_aod, ctx->bl_ready, ret);
+	dev_info(&dsi->dev, "AMS662ZS01 FOD hbm=%d in_aod=%d ready=%d need_on=%d ret=%d\n",
+		 on, ctx->in_aod, ctx->bl_ready, ctx->need_display_on, ret);
 	mutex_unlock(&ctx->bl_lock);
 	put_device(&dsi->dev);
 	return ret;
@@ -1100,11 +1216,14 @@ int ams662zs01_set_refresh_120(struct device_node *node, bool enabled)
 	if (!ctx || (enabled && !ctx->supports_120hz)) {
 		ret = -EINVAL;
 	} else {
-		bool changed = (ctx->refresh_120hz != enabled);
-		ctx->refresh_120hz = enabled;
 		mutex_lock(&ctx->bl_lock);
-		if (changed && ctx->bl_ready) {
+		if (ctx->refresh_120hz != enabled || ctx->refresh_pending) {
+			ctx->refresh_120hz = enabled;
+			ctx->refresh_pending = ctx->bl_ready;
+		}
+		if (ctx->refresh_pending) {
 			ret = ams662zs01_apply_refresh_locked(dsi, ctx);
+			ctx->refresh_pending = !!ret;
 			dev_info(&dsi->dev, "AMS662ZS01 live refresh=%uHz ret=%d\n",
 				 enabled ? 120 : 60, ret);
 		}
@@ -1126,3 +1245,14 @@ void ams662zs01_frame_done(struct drm_panel *panel);
 void ams662zs01_frame_done(struct drm_panel *panel)
 {
 }
+
+static int ams662zs01_panel_set_refresh(struct drm_panel *panel, bool enabled)
+{
+	return ams662zs01_set_refresh_120(panel->dev->of_node, enabled);
+}
+
+static const struct martini_dsi_panel_ops ams662zs01_runtime_ops = {
+	.set_refresh = ams662zs01_panel_set_refresh,
+	.frame_pending = ams662zs01_frame_pending,
+	.frame_done = ams662zs01_frame_done,
+};

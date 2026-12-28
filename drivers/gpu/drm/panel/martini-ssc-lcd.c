@@ -82,6 +82,7 @@ void martini_lcd_brightness_changed(u16 value)
 {
 	martini_lcd_notify(MARTINI_LCD_BRIGHTNESS, value);
 }
+EXPORT_SYMBOL_GPL(martini_lcd_brightness_changed);
 
 /* ColorOS sends Oplus power states to DRM. The sensor HAL takes SDE DPMS. */
 void martini_lcd_power_status(int status)
@@ -96,6 +97,7 @@ void martini_lcd_power_status(int status)
 	if (status >= 0 && status < ARRAY_SIZE(dpms))
 		martini_lcd_notify(MARTINI_LCD_POWER, dpms[status]);
 }
+EXPORT_SYMBOL_GPL(martini_lcd_power_status);
 
 static int martini_lcd_open(struct inode *inode, struct file *file)
 {
@@ -196,3 +198,7 @@ void martini_lcd_register(struct device *dev)
 	if (ret)
 		dev_warn(dev, "SSC LCD event registration failed: %d\n", ret);
 }
+EXPORT_SYMBOL_GPL(martini_lcd_register);
+
+MODULE_DESCRIPTION("OnePlus 9RT ColorOS SSC LCD event interface");
+MODULE_LICENSE("GPL");

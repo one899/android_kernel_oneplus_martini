@@ -15,7 +15,6 @@
 #include <linux/of.h>
 #include "msm_kms.h"
 
-extern int ams662zs01_set_refresh_120(struct device_node *node, bool enabled);
 extern void dpu_encoder_martini_update_te_for_crtc(struct drm_crtc *crtc, const struct drm_display_mode *mode);
 
 /*
@@ -293,86 +292,9 @@ void msm_atomic_commit_tail(struct drm_atomic_state *state)
 			    old_cs->mode.hdisplay == new_cs->mode.hdisplay &&
 			    old_cs->mode.vdisplay == new_cs->mode.vdisplay &&
 			    drm_mode_vrefresh(&old_cs->mode) != drm_mode_vrefresh(&new_cs->mode)) {
-				struct device_node *pnode =
-					of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01-dvt");
-				if (!pnode)
-					pnode = of_find_compatible_node(NULL, NULL, "samsung,ams662zs01");
 				crtc->mode = new_cs->mode;
-				if (pnode) {
-					ams662zs01_set_refresh_120(pnode,
-						drm_mode_vrefresh(&new_cs->mode) > 60);
-					of_node_put(pnode);
-				}
+				msm_dsi_martini_set_refresh_for_crtc(crtc,
+							drm_mode_vrefresh(&new_cs->mode) > 60);
 				dpu_encoder_martini_update_te_for_crtc(crtc, &new_cs->mode);
 			}
 		}

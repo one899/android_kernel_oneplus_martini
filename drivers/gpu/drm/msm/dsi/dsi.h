@@ -57,6 +57,9 @@ void msm_dsi_manager_unregister(struct msm_dsi *msm_dsi);
 void msm_dsi_manager_tpg_enable(void);
 
 /* dsi host */
+int msm_dsi_host_martini_set_refresh(struct mipi_dsi_host *host, bool enabled);
+bool msm_dsi_host_martini_frame_pending(struct mipi_dsi_host *host);
+void msm_dsi_host_martini_frame_done(struct mipi_dsi_host *host);
 struct msm_dsi_host;
 int msm_dsi_host_xfer_prepare(struct mipi_dsi_host *host,
 					const struct mipi_dsi_msg *msg);

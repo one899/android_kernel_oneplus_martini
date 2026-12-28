@@ -303,6 +303,7 @@ void msm_dsi_snapshot(struct msm_disp_state *disp_state, struct msm_dsi *msm_dsi
 bool msm_dsi_is_cmd_mode(struct msm_dsi *msm_dsi);
 bool msm_dsi_martini_lock_kickoff(struct msm_dsi *dsi);
 void msm_dsi_martini_unlock_kickoff(struct msm_dsi *dsi);
+void msm_dsi_martini_set_refresh_for_crtc(struct drm_crtc *crtc, bool enabled);
 bool msm_dsi_martini_frame_pending(struct drm_encoder *encoder);
 void msm_dsi_martini_frame_done(struct drm_encoder *encoder);
 bool msm_dsi_is_bonded_dsi(struct msm_dsi *msm_dsi);
@@ -326,6 +327,10 @@ static inline int msm_dsi_modeset_init(struct msm_dsi *msm_dsi,
 static inline void msm_dsi_snapshot(struct msm_disp_state *disp_state, struct msm_dsi *msm_dsi)
 {
 }
+static inline void msm_dsi_martini_set_refresh_for_crtc(struct drm_crtc *crtc, bool enabled)
+{
+}
+
 static inline bool msm_dsi_martini_frame_pending(struct drm_encoder *encoder)
 {
 	return false;

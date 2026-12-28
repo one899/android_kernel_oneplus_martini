@@ -1,17 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 
-#include <drm/drm_panel.h>
-
-#if IS_REACHABLE(CONFIG_DRM_PANEL_SAMSUNG_AMS662ZS01)
-bool ams662zs01_frame_pending(struct drm_panel *panel);
-void ams662zs01_frame_done(struct drm_panel *panel);
-
-static struct drm_panel *martini_dsi_panel(struct drm_encoder *encoder)
+static struct msm_dsi *martini_dsi_from_encoder(struct drm_encoder *encoder)
 {
 	struct drm_bridge *bridge;
 	struct msm_dsi *dsi;
-	struct device_node *node;
-	struct drm_panel *panel;
 
 	if (!of_machine_is_compatible("oneplus,martini"))
 		return NULL;
@@ -19,41 +11,37 @@ static struct drm_panel *martini_dsi_panel(struct drm_encoder *encoder)
 	bridge = drm_bridge_chain_get_first_bridge(encoder);
 	if (!bridge || bridge->funcs != &dsi_mgr_bridge_funcs)
 		return NULL;
-
 	dsi = dsi_mgr_get_dsi(dsi_mgr_bridge_get_id(bridge));
-	if (!dsi || !dsi->next_bridge)
-		return NULL;
+	return dsi && dsi->next_bridge ? dsi : NULL;
+}
 
-	node = dsi->next_bridge->of_node;
-	if (!of_device_is_compatible(node, "samsung,ams662zs01") &&
-	    !of_device_is_compatible(node, "samsung,ams662zs01-dvt"))
-		return NULL;
+void msm_dsi_martini_set_refresh_for_crtc(struct drm_crtc *crtc, bool enabled)
+{
+	struct drm_encoder *encoder;
 
-	panel = of_drm_find_panel(node);
-	return IS_ERR(panel) ? NULL : panel;
+	drm_for_each_encoder_mask(encoder, crtc->dev, crtc->state->encoder_mask) {
+		struct msm_dsi *dsi = martini_dsi_from_encoder(encoder);
+		int ret;
+
+		if (!dsi)
+			continue;
+		ret = msm_dsi_host_martini_set_refresh(dsi->host, enabled);
+		if (ret)
+			DRM_ERROR("panel refresh command failed: %d\n", ret);
+	}
 }
 
 bool msm_dsi_martini_frame_pending(struct drm_encoder *encoder)
 {
-	struct drm_panel *panel = martini_dsi_panel(encoder);
+	struct msm_dsi *dsi = martini_dsi_from_encoder(encoder);
 
-	return panel && ams662zs01_frame_pending(panel);
+	return dsi && msm_dsi_host_martini_frame_pending(dsi->host);
 }
 
 void msm_dsi_martini_frame_done(struct drm_encoder *encoder)
 {
-	struct drm_panel *panel = martini_dsi_panel(encoder);
+	struct msm_dsi *dsi = martini_dsi_from_encoder(encoder);
 
-	if (panel)
-		ams662zs01_frame_done(panel);
+	if (dsi)
+		msm_dsi_host_martini_frame_done(dsi->host);
 }
-#else
-bool msm_dsi_martini_frame_pending(struct drm_encoder *encoder)
-{
-	return false;
-}
-
-void msm_dsi_martini_frame_done(struct drm_encoder *encoder)
-{
-}
-#endif
