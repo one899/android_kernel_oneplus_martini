@@ -1074,6 +1074,7 @@ struct ath11k_base {
 
 	enum ath11k_pm_policy pm_policy;
 	enum ath11k_pm_policy actual_pm_policy;
+	bool resume_early_failed;
 	struct notifier_block pm_nb;
 
 	/* must be last */

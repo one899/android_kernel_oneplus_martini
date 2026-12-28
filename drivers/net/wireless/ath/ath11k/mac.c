@@ -7,6 +7,7 @@
 #include <net/mac80211.h>
 #include <net/cfg80211.h>
 #include <linux/etherdevice.h>
+#include <linux/rtnetlink.h>
 #include <linux/bitfield.h>
 #include <linux/inetdevice.h>
 #include <net/if_inet6.h>
@@ -1229,7 +1230,11 @@ static int ath11k_mac_vif_setup_ps(struct ath11k_vif *arvif)
 	if (arvif->vif->type != NL80211_IFTYPE_STATION)
 		return 0;
 
-	enable_ps = arvif->ps;
+	/* MARTINI_P2P_MCC_NO_PS: disable STA power save on P2P and during multi-vdev
+	 * concurrency (MCC) on single-radio WCN6855 to prevent massive A-MPDU RX
+	 * reordering/drops (16% TCP retransmits -> 246 KB/s O+Share collapse).
+	 */
+	enable_ps = arvif->ps && !vif->p2p && ar->num_started_vdevs <= 1;
 
 	if (enable_ps) {
 		psmode = WMI_STA_PS_MODE_ENABLED;
@@ -7322,8 +7327,11 @@ ath11k_mac_vdev_start_restart(struct ath11k_vif *arvif,
 						   &arvif->reg_tpc_info);
 	}
 
-	if (!restart)
+	if (!restart) {
 		ar->num_started_vdevs++;
+		if (ar->num_started_vdevs > 1) /* MARTINI_P2P_MCC_PS_START */
+			ath11k_mac_config_ps(ar);
+	}
 
 	ath11k_dbg(ab, ATH11K_DBG_MAC,  "vdev %pM started, vdev_id %d\n",
 		   arvif->vif->addr, arvif->vdev_id);
@@ -7379,6 +7387,8 @@ static int ath11k_mac_vdev_stop(struct ath11k_vif *arvif)
 	WARN_ON(ar->num_started_vdevs == 0);
 
 	ar->num_started_vdevs--;
+	if (ar->num_started_vdevs == 1) /* MARTINI_P2P_MCC_PS_STOP */
+		ath11k_mac_config_ps(ar);
 	ath11k_dbg(ar->ab, ATH11K_DBG_MAC, "vdev %pM stopped, vdev_id %d\n",
 		   arvif->vif->addr, arvif->vdev_id);
 
@@ -9885,6 +9895,28 @@ static int ath11k_mac_op_sta_state(struct ieee80211_hw *hw,
 	return ret;
 }
 
+/* MARTINI_P2P0_NETDEV: allow runtime P2P_CLIENT <-> P2P_GO switching on p2p0 */
+static int ath11k_mac_op_change_interface(struct ieee80211_hw *hw,
+					  struct ieee80211_vif *vif,
+					  enum nl80211_iftype new_type,
+					  bool new_p2p)
+{
+	enum nl80211_iftype old_type = vif->type;
+	bool old_p2p = vif->p2p;
+	int ret;
+
+	ath11k_mac_op_remove_interface(hw, vif);
+	vif->type = new_type;
+	vif->p2p = new_p2p;
+	ret = ath11k_mac_op_add_interface(hw, vif);
+	if (ret) {
+		vif->type = old_type;
+		vif->p2p = old_p2p;
+		ath11k_mac_op_add_interface(hw, vif);
+	}
+	return ret;
+}
+
 static const struct ieee80211_ops ath11k_ops = {
 	.tx				= ath11k_mac_op_tx,
 	.wake_tx_queue			= ieee80211_handle_wake_tx_queue,
@@ -9893,6 +9925,7 @@ static const struct ieee80211_ops ath11k_ops = {
 	.reconfig_complete              = ath11k_mac_op_reconfig_complete,
 	.add_interface                  = ath11k_mac_op_add_interface,
 	.remove_interface		= ath11k_mac_op_remove_interface,
+	.change_interface		= ath11k_mac_op_change_interface,
 	.update_vif_offload		= ath11k_mac_op_update_vif_offload,
 	.config                         = ath11k_mac_op_config,
 	.bss_info_changed               = ath11k_mac_op_bss_info_changed,
@@ -10109,9 +10142,11 @@ static int ath11k_mac_setup_iface_combinations(struct ath11k *ar)
 	struct ieee80211_iface_combination *combinations;
 	struct ieee80211_iface_limit *limits;
 	int n_limits, n_combos;
-	bool p2p;
+	bool p2p, p2p_dev;
 
-	p2p = ab->hw_params.interface_modes & BIT(NL80211_IFTYPE_P2P_DEVICE);
+	p2p_dev = ab->hw_params.interface_modes & BIT(NL80211_IFTYPE_P2P_DEVICE);
+	p2p = p2p_dev || (ab->hw_params.interface_modes &
+			  (BIT(NL80211_IFTYPE_P2P_CLIENT) | BIT(NL80211_IFTYPE_P2P_GO)));
 
 	if (ab->hw_params.support_dual_stations)
 		n_combos = 2;
@@ -10122,7 +10157,7 @@ static int ath11k_mac_setup_iface_combinations(struct ath11k *ar)
 	if (!combinations)
 		return -ENOMEM;
 
-	if (p2p)
+	if (p2p_dev)
 		n_limits = 3;
 	else
 		n_limits = 2;
@@ -10165,9 +10200,10 @@ static int ath11k_mac_setup_iface_combinations(struct ath11k *ar)
 		combinations[1].num_different_channels = 2;
 	}
 
-	if (p2p) {
+	if (p2p)
 		limits[1].types |= BIT(NL80211_IFTYPE_P2P_CLIENT) |
 			BIT(NL80211_IFTYPE_P2P_GO);
+	if (p2p_dev) {
 		limits[2].max = 1;
 		limits[2].types |= BIT(NL80211_IFTYPE_P2P_DEVICE);
 	}

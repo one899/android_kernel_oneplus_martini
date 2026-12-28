@@ -54,4 +54,4 @@ hci_uart-$(CONFIG_BT_HCIUART_MRVL)	+= hci_mrvl.o
 hci_uart-$(CONFIG_BT_HCIUART_AML)	+= hci_aml.o
 hci_uart-objs				:= $(hci_uart-y)
 
-obj-y += martini-btpower.o
+obj-$(CONFIG_POWER_SEQUENCING_QCOM_WCN) += martini-btpower.o

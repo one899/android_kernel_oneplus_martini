@@ -1616,6 +1616,18 @@ int ieee80211_register_hw(struct ieee80211_hw *hw)
 		if (result)
 			wiphy_warn(local->hw.wiphy,
 				   "Failed to add default virtual iface\n");
+
+		/* Martini: auto-create netdev p2p0 when driver uses netdev P2P (no P2P_DEVICE) */
+		if (!(local->hw.wiphy->interface_modes & BIT(NL80211_IFTYPE_P2P_DEVICE)) &&
+		    (local->hw.wiphy->interface_modes & BIT(NL80211_IFTYPE_P2P_CLIENT))) {
+			struct vif_params p2p_params = {0};
+
+			result = ieee80211_if_add(local, "p2p0", NET_NAME_ENUM, NULL,
+						  NL80211_IFTYPE_P2P_CLIENT, &p2p_params);
+			if (result)
+				wiphy_warn(local->hw.wiphy,
+					   "Failed to add default p2p0 iface: %d\n", result);
+		}
 	}
 
 	wiphy_unlock(hw->wiphy);

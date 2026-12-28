@@ -1011,6 +1011,7 @@ static struct platform_driver ipa_driver = {
 		.pm		= &ipa_pm_ops,
 		.of_match_table	= ipa_match,
 		.dev_groups	= ipa_attribute_groups,
+		.probe_type	= PROBE_PREFER_ASYNCHRONOUS,
 	},
 };
 

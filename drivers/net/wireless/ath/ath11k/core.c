@@ -250,9 +250,9 @@ static const struct ath11k_hw_params ath11k_hw_params[] = {
 			.fragment_160mhz = false,
 		},
 
+		/* MARTINI_P2P0_NETDEV: use real netdev p2p0 instead of non-netdev P2P-device */
 		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
 					BIT(NL80211_IFTYPE_AP) |
-					BIT(NL80211_IFTYPE_P2P_DEVICE) |
 					BIT(NL80211_IFTYPE_P2P_CLIENT) |
 					BIT(NL80211_IFTYPE_P2P_GO),
 		.supports_monitor = false,
@@ -424,9 +424,9 @@ static const struct ath11k_hw_params ath11k_hw_params[] = {
 			.fragment_160mhz = false,
 		},
 
+		/* MARTINI_P2P0_NETDEV: use real netdev p2p0 instead of non-netdev P2P-device */
 		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
 					BIT(NL80211_IFTYPE_AP) |
-					BIT(NL80211_IFTYPE_P2P_DEVICE) |
 					BIT(NL80211_IFTYPE_P2P_CLIENT) |
 					BIT(NL80211_IFTYPE_P2P_GO),
 		.supports_monitor = false,
@@ -514,9 +514,9 @@ static const struct ath11k_hw_params ath11k_hw_params[] = {
 			.fragment_160mhz = false,
 		},
 
+		/* MARTINI_P2P0_NETDEV: use real netdev p2p0 instead of non-netdev P2P-device */
 		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
 					BIT(NL80211_IFTYPE_AP) |
-					BIT(NL80211_IFTYPE_P2P_DEVICE) |
 					BIT(NL80211_IFTYPE_P2P_CLIENT) |
 					BIT(NL80211_IFTYPE_P2P_GO),
 		.supports_monitor = false,
@@ -603,9 +603,9 @@ static const struct ath11k_hw_params ath11k_hw_params[] = {
 			.fragment_160mhz = false,
 		},
 
+		/* MARTINI_P2P0_NETDEV: use real netdev p2p0 instead of non-netdev P2P-device */
 		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
 					BIT(NL80211_IFTYPE_AP) |
-					BIT(NL80211_IFTYPE_P2P_DEVICE) |
 					BIT(NL80211_IFTYPE_P2P_CLIENT) |
 					BIT(NL80211_IFTYPE_P2P_GO),
 		.supports_monitor = false,
@@ -858,9 +858,9 @@ static const struct ath11k_hw_params ath11k_hw_params[] = {
 			.fragment_160mhz = false,
 		},
 
+		/* MARTINI_P2P0_NETDEV: use real netdev p2p0 instead of non-netdev P2P-device */
 		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
 					BIT(NL80211_IFTYPE_AP) |
-					BIT(NL80211_IFTYPE_P2P_DEVICE) |
 					BIT(NL80211_IFTYPE_P2P_CLIENT) |
 					BIT(NL80211_IFTYPE_P2P_GO),
 		.supports_monitor = false,
@@ -946,9 +946,9 @@ static const struct ath11k_hw_params ath11k_hw_params[] = {
 			.fragment_160mhz = false,
 		},
 
+		/* MARTINI_P2P0_NETDEV: use real netdev p2p0 instead of non-netdev P2P-device */
 		.interface_modes = BIT(NL80211_IFTYPE_STATION) |
 					BIT(NL80211_IFTYPE_AP) |
-					BIT(NL80211_IFTYPE_P2P_DEVICE) |
 					BIT(NL80211_IFTYPE_P2P_CLIENT) |
 					BIT(NL80211_IFTYPE_P2P_GO),
 		.supports_monitor = false,
@@ -1357,6 +1357,7 @@ int ath11k_core_resume_early(struct ath11k_base *ab)
 {
 	int ret;
 
+	ab->resume_early_failed = false;
 	ret = ath11k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
 		return ret;
@@ -1366,8 +1367,10 @@ int ath11k_core_resume_early(struct ath11k_base *ab)
 
 	reinit_completion(&ab->restart_completed);
 	ret = ath11k_hif_power_up(ab);
-	if (ret)
+	if (ret) {
+		ab->resume_early_failed = true;
 		ath11k_warn(ab, "failed to power up hif during resume: %d\n", ret);
+	}
 
 	return ret;
 }
@@ -1440,6 +1443,11 @@ static int ath11k_core_resume_wow(struct ath11k_base *ab)
 int ath11k_core_resume(struct ath11k_base *ab)
 {
 	int ret;
+
+	if (ab->resume_early_failed) {
+		ath11k_warn(ab, "skipping normal resume after early resume failure\n");
+		return -EIO;
+	}
 
 	ret = ath11k_core_continue_suspend_resume(ab);
 	if (ret <= 0)
