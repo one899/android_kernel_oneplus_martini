@@ -15,6 +15,7 @@
 #include <linux/interrupt.h>
 #include <linux/ioctl.h>
 #include <linux/kernel.h>
+#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -56,6 +57,32 @@
 #define GF_IOC_CLEAN_TOUCH_FLAG		_IO(GF_IOC_MAGIC, 20)
 #define GF_IOC_AUTO_SEND_TOUCHDOWN	_IO(GF_IOC_MAGIC, 21)
 #define GF_IOC_AUTO_SEND_TOUCHUP	_IO(GF_IOC_MAGIC, 22)
+
+#define OPLUS_DISP_IOC_MAGIC		'o'
+#define PANEL_IOCTL_SET_SEED		_IOW(OPLUS_DISP_IOC_MAGIC, 0x03, u32)
+#define PANEL_IOCTL_GET_SEED		_IOWR(OPLUS_DISP_IOC_MAGIC, 0x04, u32)
+#define PANEL_IOCTL_SET_AOD		_IOW(OPLUS_DISP_IOC_MAGIC, 0x08, u32)
+#define PANEL_IOCTL_GET_AOD		_IOWR(OPLUS_DISP_IOC_MAGIC, 0x09, u32)
+#define PANEL_IOCTL_GET_MAX_BRIGHTNESS	_IOWR(OPLUS_DISP_IOC_MAGIC, 0x0b, u32)
+#define PANEL_IOCTL_SET_HBM		_IOW(OPLUS_DISP_IOC_MAGIC, 0x0f, u32)
+#define PANEL_IOCTL_GET_HBM		_IOWR(OPLUS_DISP_IOC_MAGIC, 0x10, u32)
+#define PANEL_IOCTL_SET_DIM_ALPHA	_IOW(OPLUS_DISP_IOC_MAGIC, 0x11, u32)
+#define PANEL_IOCTL_GET_DIM_ALPHA	_IOWR(OPLUS_DISP_IOC_MAGIC, 0x12, u32)
+#define PANEL_IOCTL_SET_DIM_DC_ALPHA	_IOW(OPLUS_DISP_IOC_MAGIC, 0x13, u32)
+#define PANEL_IOCTL_GET_DIM_DC_ALPHA	_IOWR(OPLUS_DISP_IOC_MAGIC, 0x14, u32)
+#define PANEL_IOCTL_SET_POWER_STATUS	_IOW(OPLUS_DISP_IOC_MAGIC, 0x18, u32)
+#define PANEL_IOCTL_GET_POWER_STATUS	_IOWR(OPLUS_DISP_IOC_MAGIC, 0x19, u32)
+#define PANEL_IOCTL_SET_CLOSEBL_FLAG	_IOW(OPLUS_DISP_IOC_MAGIC, 0x1b, u32)
+#define PANEL_IOCTL_GET_CLOSEBL_FLAG	_IOWR(OPLUS_DISP_IOC_MAGIC, 0x1c, u32)
+#define PANEL_IOCTL_SET_DIMLAYER_HBM	_IOW(OPLUS_DISP_IOC_MAGIC, 0x1f, u32)
+#define PANEL_IOCTL_GET_DIMLAYER_HBM	_IOWR(OPLUS_DISP_IOC_MAGIC, 0x20, u32)
+#define PANEL_IOCTL_SET_DIMLAYER_BL_EN	_IOW(OPLUS_DISP_IOC_MAGIC, 0x21, u32)
+#define PANEL_IOCTL_GET_DIMLAYER_BL_EN	_IOWR(OPLUS_DISP_IOC_MAGIC, 0x22, u32)
+#define PANEL_IOCTL_SET_ULP_AOD		_IOW(OPLUS_DISP_IOC_MAGIC, 0x33, u32)
+#define PANEL_IOCTL_GET_ULP_AOD		_IOWR(OPLUS_DISP_IOC_MAGIC, 0x34, u32)
+#define PANEL_IOCTL_GET_LCD_MAX_BL	_IOWR(OPLUS_DISP_IOC_MAGIC, 0x38, u32)
+#define PANEL_IOCTL_SET_FAKE_AOD	_IOW(OPLUS_DISP_IOC_MAGIC, 0x39, u32)
+#define PANEL_IOCTL_GET_FAKE_AOD	_IOWR(OPLUS_DISP_IOC_MAGIC, 0x3a, u32)
 
 #define NETLINK_TEST			25
 #define MAX_MSGSIZE			32
@@ -142,6 +169,12 @@ static u32 g_hbm_state;
 static u32 g_seed_mode;
 static u32 g_aod_light_mode;
 static int g_power_status = 2;
+static u32 g_dim_alpha;
+static u32 g_dim_dc_alpha;
+static u32 g_closebl_flag;
+static u32 g_ulp_aod;
+static u32 g_fake_aod;
+static bool g_oplus_disp_registered;
 
 static void gf_sendnlmsg(u8 cmd);
 static void gf_notify_touch(struct gf_dev *gf_dev, u8 state);
@@ -151,25 +184,45 @@ extern int ams662zs01_set_aod_light_mode(u32 mode);
 extern int ams662zs01_set_power_status(int status);
 
 static bool g_fod_hbm_active;
+static bool g_ui_ready_sent;
 
 static void gf_fod_hbm_work(struct work_struct *work)
 {
 	struct gf_dev *gf_dev = READ_ONCE(g_gf);
-	bool pressed, enabled;
-	int ret;
+	bool pressed, dimlayer, in_aod, enabled;
+	int pwr, ret;
 
 	if (!gf_dev)
 		return;
 	pressed = READ_ONCE(gf_dev->last_touch_mode);
-	enabled = pressed && READ_ONCE(g_dimlayer_hbm);
-	if (enabled == g_fod_hbm_active)
-		return;
-	ret = ams662zs01_set_hbm(enabled);
-	if (ret)
-		return;
-	g_fod_hbm_active = enabled;
-	if (enabled && READ_ONCE(gf_dev->last_touch_mode))
+	dimlayer = READ_ONCE(g_dimlayer_hbm) != 0;
+	pwr = READ_ONCE(g_power_status);
+	in_aod = (READ_ONCE(g_ulp_aod) != 0) || (pwr == 1) || (pwr == 3);
+	/*
+	 * ColorOS draws full-screen VRI-OnScreenFingerprintDimLayer (alpha tuned
+	 * for 660-nit Global HBM) whenever dimlayer_hbm == 1 on the awake
+	 * lockscreen. Keeping HBM off until finger press crushes lockscreen
+	 * luminance by (1 - alpha)^2.2 down to ~1-2 nits. Enable HBM whenever
+	 * dimlayer is active outside AOD, or when finger is pressed in AOD,
+	 * and fire GF_NET_EVENT_UI_READY on every rising edge of finger press.
+	 */
+	enabled = (READ_ONCE(g_hbm_state) != 0) ||
+		  (pressed && dimlayer) ||
+		  (dimlayer && !in_aod);
+
+	if (enabled != g_fod_hbm_active) {
+		ret = ams662zs01_set_hbm(enabled);
+		if (ret)
+			return;
+		g_fod_hbm_active = enabled;
+	}
+
+	if (!pressed) {
+		g_ui_ready_sent = false;
+	} else if (enabled && !g_ui_ready_sent) {
 		gf_sendnlmsg(GF_NET_EVENT_UI_READY);
+		g_ui_ready_sent = true;
+	}
 }
 
 static DECLARE_WORK(g_fod_hbm_work, gf_fod_hbm_work);
@@ -232,8 +285,7 @@ static ssize_t dimlayer_hbm_store(struct kobject *kobj,
 
 	if (kstrtou32(buf, 0, &val))
 		return -EINVAL;
-	g_dimlayer_hbm = val;
-	/* This node enables FOD composition. Touch events start illumination. */
+	WRITE_ONCE(g_dimlayer_hbm, val);
 	schedule_work(&g_fod_hbm_work);
 	return count;
 }
@@ -241,7 +293,7 @@ static ssize_t dimlayer_hbm_store(struct kobject *kobj,
 static ssize_t hbm_show(struct kobject *kobj,
 			struct kobj_attribute *attr, char *buf)
 {
-	return sysfs_emit(buf, "%u\n", g_hbm_state);
+	return sysfs_emit(buf, "%u\n", READ_ONCE(g_hbm_state));
 }
 
 static ssize_t hbm_store(struct kobject *kobj,
@@ -252,8 +304,8 @@ static ssize_t hbm_store(struct kobject *kobj,
 
 	if (kstrtou32(buf, 0, &val))
 		return -EINVAL;
-	g_hbm_state = val;
-	ams662zs01_set_hbm(val != 0);
+	WRITE_ONCE(g_hbm_state, val);
+	schedule_work(&g_fod_hbm_work);
 	return count;
 }
 
@@ -316,10 +368,179 @@ static ssize_t power_status_store(struct kobject *kobj,
 
 	if (kstrtoint(buf, 0, &val) || val < 0 || val > 6)
 		return -EINVAL;
-	g_power_status = val;
+	WRITE_ONCE(g_power_status, val);
 	ams662zs01_set_power_status(val);
+	schedule_work(&g_fod_hbm_work);
 	return count;
 }
+
+static ssize_t dim_alpha_show(struct kobject *kobj,
+			      struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(g_dim_alpha));
+}
+
+static ssize_t dim_alpha_store(struct kobject *kobj,
+			       struct kobj_attribute *attr,
+			       const char *buf, size_t count)
+{
+	u32 val = 0;
+
+	if (kstrtou32(buf, 0, &val))
+		return -EINVAL;
+	WRITE_ONCE(g_dim_alpha, val);
+	return count;
+}
+
+static ssize_t dim_dc_alpha_show(struct kobject *kobj,
+				 struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "%u\n", READ_ONCE(g_dim_dc_alpha));
+}
+
+static ssize_t dim_dc_alpha_store(struct kobject *kobj,
+				  struct kobj_attribute *attr,
+				  const char *buf, size_t count)
+{
+	u32 val = 0;
+
+	if (kstrtou32(buf, 0, &val))
+		return -EINVAL;
+	WRITE_ONCE(g_dim_dc_alpha, val);
+	return count;
+}
+
+static long oplus_display_ioctl(struct file *filp, unsigned int cmd,
+				unsigned long arg)
+{
+	u32 __user *uval = (u32 __user *)arg;
+	u32 val = 0;
+
+	switch (cmd) {
+	case PANEL_IOCTL_SET_SEED:
+		if (get_user(val, uval))
+			return -EFAULT;
+		WRITE_ONCE(g_seed_mode, val);
+		return ams662zs01_set_seed(val);
+	case PANEL_IOCTL_GET_SEED:
+		val = READ_ONCE(g_seed_mode);
+		return put_user(val, uval) ? -EFAULT : 0;
+	case PANEL_IOCTL_SET_AOD:
+		if (get_user(val, uval))
+			return -EFAULT;
+		WRITE_ONCE(g_aod_light_mode, val);
+		pr_info("oplus_display: SET_AOD val=%u\n", val);
+		return ams662zs01_set_aod_light_mode(val);
+	case PANEL_IOCTL_GET_AOD:
+		val = READ_ONCE(g_aod_light_mode);
+		pr_info("oplus_display: GET_AOD val=%u\n", val);
+		return put_user(val, uval) ? -EFAULT : 0;
+	case PANEL_IOCTL_GET_MAX_BRIGHTNESS:
+	case PANEL_IOCTL_GET_LCD_MAX_BL:
+		val = 4095;
+		return put_user(val, uval) ? -EFAULT : 0;
+	case PANEL_IOCTL_SET_HBM:
+		if (get_user(val, uval))
+			return -EFAULT;
+		WRITE_ONCE(g_hbm_state, val);
+		pr_info("oplus_display: SET_HBM val=%u\n", val);
+		schedule_work(&g_fod_hbm_work);
+		return 0;
+	case PANEL_IOCTL_GET_HBM:
+		val = READ_ONCE(g_hbm_state);
+		return put_user(val, uval) ? -EFAULT : 0;
+	case PANEL_IOCTL_SET_DIM_ALPHA:
+		if (get_user(val, uval))
+			return -EFAULT;
+		WRITE_ONCE(g_dim_alpha, val);
+		return 0;
+	case PANEL_IOCTL_GET_DIM_ALPHA:
+		val = READ_ONCE(g_dim_alpha);
+		return put_user(val, uval) ? -EFAULT : 0;
+	case PANEL_IOCTL_SET_DIM_DC_ALPHA:
+		if (get_user(val, uval))
+			return -EFAULT;
+		WRITE_ONCE(g_dim_dc_alpha, val);
+		return 0;
+	case PANEL_IOCTL_GET_DIM_DC_ALPHA:
+		val = READ_ONCE(g_dim_dc_alpha);
+		return put_user(val, uval) ? -EFAULT : 0;
+	case PANEL_IOCTL_SET_POWER_STATUS:
+		if (get_user(val, uval))
+			return -EFAULT;
+		if (val > 6)
+			return -EINVAL;
+		WRITE_ONCE(g_power_status, (int)val);
+		pr_info("oplus_display: SET_POWER_STATUS val=%u\n", val);
+		ams662zs01_set_power_status((int)val);
+		schedule_work(&g_fod_hbm_work);
+		return 0;
+	case PANEL_IOCTL_GET_POWER_STATUS:
+		val = (u32)READ_ONCE(g_power_status);
+		return put_user(val, uval) ? -EFAULT : 0;
+	case PANEL_IOCTL_SET_CLOSEBL_FLAG:
+		if (get_user(val, uval))
+			return -EFAULT;
+		WRITE_ONCE(g_closebl_flag, val);
+		return 0;
+	case PANEL_IOCTL_GET_CLOSEBL_FLAG:
+		val = READ_ONCE(g_closebl_flag);
+		return put_user(val, uval) ? -EFAULT : 0;
+	case PANEL_IOCTL_SET_DIMLAYER_HBM:
+		if (get_user(val, uval))
+			return -EFAULT;
+		WRITE_ONCE(g_dimlayer_hbm, val);
+		pr_info("oplus_display: SET_DIMLAYER_HBM val=%u\n", val);
+		schedule_work(&g_fod_hbm_work);
+		return 0;
+	case PANEL_IOCTL_GET_DIMLAYER_HBM:
+		val = READ_ONCE(g_dimlayer_hbm);
+		return put_user(val, uval) ? -EFAULT : 0;
+	case PANEL_IOCTL_SET_DIMLAYER_BL_EN:
+		if (get_user(val, uval))
+			return -EFAULT;
+		WRITE_ONCE(g_dimlayer_bl_en, val);
+		return 0;
+	case PANEL_IOCTL_GET_DIMLAYER_BL_EN:
+		val = READ_ONCE(g_dimlayer_bl_en);
+		return put_user(val, uval) ? -EFAULT : 0;
+	case PANEL_IOCTL_SET_ULP_AOD:
+		if (get_user(val, uval))
+			return -EFAULT;
+		WRITE_ONCE(g_ulp_aod, val);
+		pr_info("oplus_display: SET_ULP_AOD val=%u\n", val);
+		schedule_work(&g_fod_hbm_work);
+		return 0;
+	case PANEL_IOCTL_GET_ULP_AOD:
+		val = READ_ONCE(g_ulp_aod);
+		return put_user(val, uval) ? -EFAULT : 0;
+	case PANEL_IOCTL_SET_FAKE_AOD:
+		if (get_user(val, uval))
+			return -EFAULT;
+		WRITE_ONCE(g_fake_aod, val);
+		pr_info("oplus_display: SET_FAKE_AOD val=%u\n", val);
+		return 0;
+	case PANEL_IOCTL_GET_FAKE_AOD:
+		val = READ_ONCE(g_fake_aod);
+		return put_user(val, uval) ? -EFAULT : 0;
+	default:
+		return -ENOTTY;
+	}
+}
+
+static const struct file_operations oplus_display_fops = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = oplus_display_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+	.llseek = noop_llseek,
+};
+
+static struct miscdevice oplus_display_miscdev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "oplus_display",
+	.fops = &oplus_display_fops,
+	.mode = 0666,
+};
 
 static struct kobj_attribute notify_fppress_attr = __ATTR_RW(notify_fppress);
 static struct kobj_attribute dimlayer_bl_en_attr = __ATTR_RW(dimlayer_bl_en);
@@ -328,6 +549,8 @@ static struct kobj_attribute hbm_attr = __ATTR_RW(hbm);
 static struct kobj_attribute seed_attr = __ATTR_RW(seed);
 static struct kobj_attribute aod_light_mode_set_attr = __ATTR_RW(aod_light_mode_set);
 static struct kobj_attribute power_status_attr = __ATTR_RW(power_status);
+static struct kobj_attribute dim_alpha_attr = __ATTR_RW(dim_alpha);
+static struct kobj_attribute dim_dc_alpha_attr = __ATTR_RW(dim_dc_alpha);
 static struct kobj_attribute max_brightness_attr = __ATTR_RO(max_brightness);
 
 static struct attribute *oplus_display_attrs[] = {
@@ -338,6 +561,8 @@ static struct attribute *oplus_display_attrs[] = {
 	&seed_attr.attr,
 	&aod_light_mode_set_attr.attr,
 	&power_status_attr.attr,
+	&dim_alpha_attr.attr,
+	&dim_dc_alpha_attr.attr,
 	&max_brightness_attr.attr,
 	NULL,
 };
@@ -880,6 +1105,12 @@ static int goodix_fp_probe(struct platform_device *pdev)
 		    sysfs_create_group(g_oplus_display_kobj, &oplus_display_attr_group))
 			dev_warn(dev, "oplus_display sysfs group failed\n");
 	}
+	if (!g_oplus_disp_registered) {
+		if (misc_register(&oplus_display_miscdev))
+			dev_warn(dev, "/dev/oplus_display misc_register failed\n");
+		else
+			g_oplus_disp_registered = true;
+	}
 
 	g_gf = gf_dev;
 	if (!g_tp_handler_registered) {
@@ -911,6 +1142,10 @@ static void goodix_fp_remove(struct platform_device *pdev)
 		g_tp_handler_registered = false;
 	}
 	cancel_work_sync(&g_fod_hbm_work);
+	if (g_oplus_disp_registered) {
+		misc_deregister(&oplus_display_miscdev);
+		g_oplus_disp_registered = false;
+	}
 	if (g_nl_sk) {
 		netlink_kernel_release(g_nl_sk);
 		g_nl_sk = NULL;

@@ -3,6 +3,7 @@
  * Protocol reference: Oplus synaptics_tcm_oncell, copyright 2018-2020 Oplus.
  * No flash update, Android input policy, or vendor userspace ABI is required.
  */
+#include <linux/cpufreq.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
@@ -13,7 +14,10 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/pm_qos.h>
+#include <linux/proc_fs.h>
 #include <linux/regulator/consumer.h>
+#include <linux/seq_file.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
@@ -55,6 +59,12 @@ struct s3908 {
 	struct regulator_bulk_data supplies[2];
 	struct mutex lock;
 	struct work_struct recovery;
+	struct delayed_work boost_release;
+	struct cpufreq_policy *boost_policies[3];
+	struct freq_qos_request boost_requests[3];
+	struct proc_dir_entry *proc_dir;
+	unsigned long boost_last_jiffies;
+	bool boost_ready;
 	u8 *rx;
 	u8 *tx;
 	u8 *scratch;
@@ -70,22 +80,10 @@ struct s3908 {
 
 
 /* Martini native 6.18 Touch-to-Render CPU boost + full ColorOS /proc/touchpanel/ ABI */
-#include <linux/cpufreq.h>
-#include <linux/pm_qos.h>
-#include <linux/proc_fs.h>
-#include <linux/seq_file.h>
-
-static struct s3908 *g_martini_ts;
-static struct freq_qos_request martini_tb_req[3];
-static bool martini_tb_ready;
-static struct delayed_work martini_tb_release_work;
-static unsigned long martini_tb_last_jiffies;
-
 static const unsigned int martini_tb_cpus[3] = { 0, 4, 7 };
 static const s32 martini_tb_freqs_normal[3] = { 1324800, 1555200, 1804800 };
 static const s32 martini_tb_freqs_game[3]   = { 1555200, 1996800, 2380800 };
 
-static struct proc_dir_entry *g_tp_proc_dir;
 static u32 g_tp_game_switch = 1;
 static u32 g_tp_smooth_level = 3;
 static u32 g_tp_sensitive_level = 3;
@@ -102,60 +100,66 @@ static int martini_s3908_set_dc(struct s3908 *ts, u8 id, u16 val)
 	u8 payload[3] = { id, val & 0xff, (val >> 8) & 0xff };
 	int ret;
 
-	if (!ts || ts->stopping)
-		return -ENODEV;
 	mutex_lock(&ts->lock);
-	ret = s3908_command(ts, TCM_SET_DYNAMIC_CONFIG, payload, sizeof(payload));
+	if (ts->stopping)
+		ret = -ENODEV;
+	else
+		ret = s3908_command(ts, TCM_SET_DYNAMIC_CONFIG, payload, sizeof(payload));
 	mutex_unlock(&ts->lock);
 	return ret;
 }
 
-static void martini_tb_init_once(void)
+static void martini_tb_init_once(struct s3908 *ts)
 {
-	int i;
+	int i, ret;
 
-	if (martini_tb_ready)
+	if (ts->boost_ready)
 		return;
-	for (i = 0; i < 3; i++) {
-		struct cpufreq_policy *pol = cpufreq_cpu_get(martini_tb_cpus[i]);
-		if (pol) {
-			freq_qos_add_request(&pol->constraints, &martini_tb_req[i],
-					     FREQ_QOS_MIN, FREQ_QOS_MIN_DEFAULT_VALUE);
-			cpufreq_cpu_put(pol);
+	for (i = 0; i < ARRAY_SIZE(ts->boost_requests); i++) {
+		struct cpufreq_policy *policy = cpufreq_cpu_get(martini_tb_cpus[i]);
+
+		if (!policy)
+			continue;
+		ret = freq_qos_add_request(&policy->constraints, &ts->boost_requests[i],
+					   FREQ_QOS_MIN, FREQ_QOS_MIN_DEFAULT_VALUE);
+		if (ret < 0) {
+			cpufreq_cpu_put(policy);
+			dev_warn(&ts->client->dev, "touch boost CPU%u: %d\n",
+				 martini_tb_cpus[i], ret);
+			continue;
 		}
+		ts->boost_policies[i] = policy;
 	}
-	martini_tb_ready = true;
+	ts->boost_ready = true;
 }
 
 static void martini_tb_release_fn(struct work_struct *work)
 {
+	struct s3908 *ts = container_of(to_delayed_work(work), struct s3908, boost_release);
 	int i;
 
-	if (!martini_tb_ready)
-		return;
-	for (i = 0; i < 3; i++)
-		if (martini_tb_req[i].qos)
-			freq_qos_update_request(&martini_tb_req[i], FREQ_QOS_MIN_DEFAULT_VALUE);
+	for (i = 0; i < ARRAY_SIZE(ts->boost_requests); i++)
+		if (freq_qos_request_active(&ts->boost_requests[i]))
+			freq_qos_update_request(&ts->boost_requests[i], FREQ_QOS_MIN_DEFAULT_VALUE);
 }
 
-static void martini_tb_kick(void)
+static void martini_tb_kick(struct s3908 *ts)
 {
 	unsigned long now = jiffies;
 	const s32 *freqs = g_tp_game_switch ? martini_tb_freqs_game : martini_tb_freqs_normal;
 	unsigned int hold_ms = g_tp_game_switch ? 180 : (80 + g_tp_smooth_level * 20);
 	int i;
 
-	if (!martini_tb_ready) {
-		INIT_DELAYED_WORK(&martini_tb_release_work, martini_tb_release_fn);
-		martini_tb_init_once();
+	if (ts->stopping)
+		return;
+	martini_tb_init_once(ts);
+	if (time_after(now, ts->boost_last_jiffies + msecs_to_jiffies(40))) {
+		ts->boost_last_jiffies = now;
+		for (i = 0; i < ARRAY_SIZE(ts->boost_requests); i++)
+			if (freq_qos_request_active(&ts->boost_requests[i]))
+				freq_qos_update_request(&ts->boost_requests[i], freqs[i]);
 	}
-	if (time_after(now, martini_tb_last_jiffies + msecs_to_jiffies(40))) {
-		martini_tb_last_jiffies = now;
-		for (i = 0; i < 3; i++)
-			if (martini_tb_req[i].qos)
-				freq_qos_update_request(&martini_tb_req[i], freqs[i]);
-	}
-	mod_delayed_work(system_highpri_wq, &martini_tb_release_work, msecs_to_jiffies(hold_ms));
+	mod_delayed_work(system_highpri_wq, &ts->boost_release, msecs_to_jiffies(hold_ms));
 }
 
 #define DEFINE_TP_PROC_U32(fname, var, dc_id_expr, dc_val_expr) \
@@ -166,11 +170,13 @@ static int tp_##fname##_show(struct seq_file *m, void *v) \
 } \
 static int tp_##fname##_open(struct inode *inode, struct file *file) \
 { \
-	return single_open(file, tp_##fname##_show, NULL); \
+	return single_open(file, tp_##fname##_show, pde_data(inode)); \
 } \
 static ssize_t tp_##fname##_write(struct file *file, const char __user *buf, \
 				  size_t count, loff_t *ppos) \
 { \
+	struct seq_file *m = file->private_data; \
+	struct s3908 *ts = m->private; \
 	char kbuf[32]; \
 	u32 val = 0; \
 	u8 dc_id = (dc_id_expr); \
@@ -182,8 +188,8 @@ static ssize_t tp_##fname##_write(struct file *file, const char __user *buf, \
 	if (kstrtou32(strim(kbuf), 0, &val)) \
 		return -EINVAL; \
 	var = val; \
-	if (dc_id && g_martini_ts) \
-		martini_s3908_set_dc(g_martini_ts, dc_id, (dc_val_expr)); \
+	if (dc_id) \
+		martini_s3908_set_dc(ts, dc_id, (dc_val_expr)); \
 	return count; \
 } \
 static const struct proc_ops tp_##fname##_fops = { \
@@ -218,22 +224,36 @@ static const struct proc_ops tp_coordinate_fops = {
 	.proc_release = single_release,
 };
 
-static void martini_tp_proc_init(struct s3908 *ts)
+static int martini_tp_proc_init(struct s3908 *ts)
 {
-	g_martini_ts = ts;
-	if (g_tp_proc_dir)
-		return;
-	g_tp_proc_dir = proc_mkdir("touchpanel", NULL);
-	if (!g_tp_proc_dir)
-		return;
-	proc_create("game_switch_enable", 0666, g_tp_proc_dir, &tp_game_switch_enable_fops);
-	proc_create("smooth_level", 0666, g_tp_proc_dir, &tp_smooth_level_fops);
-	proc_create("sensitive_level", 0666, g_tp_proc_dir, &tp_sensitive_level_fops);
-	proc_create("oplus_tp_limit_enable", 0666, g_tp_proc_dir, &tp_oplus_tp_limit_enable_fops);
-	proc_create("oplus_tp_direction", 0666, g_tp_proc_dir, &tp_oplus_tp_direction_fops);
-	proc_create("double_tap_enable", 0666, g_tp_proc_dir, &tp_double_tap_enable_fops);
-	proc_create("fp_enable", 0666, g_tp_proc_dir, &tp_fp_enable_fops);
-	proc_create("coordinate", 0444, g_tp_proc_dir, &tp_coordinate_fops);
+	static const struct {
+		const char *name;
+		umode_t mode;
+		const struct proc_ops *ops;
+	} entries[] = {
+		{ "game_switch_enable", 0666, &tp_game_switch_enable_fops },
+		{ "smooth_level", 0666, &tp_smooth_level_fops },
+		{ "sensitive_level", 0666, &tp_sensitive_level_fops },
+		{ "oplus_tp_limit_enable", 0666, &tp_oplus_tp_limit_enable_fops },
+		{ "oplus_tp_direction", 0666, &tp_oplus_tp_direction_fops },
+		{ "double_tap_enable", 0666, &tp_double_tap_enable_fops },
+		{ "fp_enable", 0666, &tp_fp_enable_fops },
+		{ "coordinate", 0444, &tp_coordinate_fops },
+	};
+	int i;
+
+	ts->proc_dir = proc_mkdir("touchpanel", NULL);
+	if (!ts->proc_dir)
+		return -ENOMEM;
+	for (i = 0; i < ARRAY_SIZE(entries); i++) {
+		if (!proc_create_data(entries[i].name, entries[i].mode, ts->proc_dir,
+				      entries[i].ops, ts)) {
+			proc_remove(ts->proc_dir);
+			ts->proc_dir = NULL;
+			return -ENOMEM;
+		}
+	}
+	return 0;
 }
 
 static int s3908_recv(struct s3908 *ts)
@@ -448,7 +468,7 @@ static void s3908_release_contacts(struct s3908 *ts)
 		return;
 	input_mt_sync_frame(ts->input);
 	input_sync(ts->input);
-	martini_tb_kick();
+	martini_tb_kick(ts);
 }
 
 static int s3908_configure(struct s3908 *ts)
@@ -549,7 +569,6 @@ static int s3908_configure(struct s3908 *ts)
 				 dc_cfg[d].name, dc_cfg[d].id, dc_cfg[d].val, dret);
 		}
 	}
-	martini_tp_proc_init(ts);
 	return 0;
 }
 
@@ -636,6 +655,27 @@ static void s3908_power_off(void *data)
 	regulator_bulk_disable(ARRAY_SIZE(ts->supplies), ts->supplies);
 }
 
+/* Registered after input, before IRQ, so devres quiesces IRQs first. */
+static void s3908_cleanup(void *data)
+{
+	struct s3908 *ts = data;
+	int i;
+
+	mutex_lock(&ts->lock);
+	ts->stopping = true;
+	mutex_unlock(&ts->lock);
+	proc_remove(ts->proc_dir);
+	ts->proc_dir = NULL;
+	cancel_work_sync(&ts->recovery);
+	cancel_delayed_work_sync(&ts->boost_release);
+	for (i = 0; i < ARRAY_SIZE(ts->boost_requests); i++) {
+		if (freq_qos_request_active(&ts->boost_requests[i]))
+			freq_qos_remove_request(&ts->boost_requests[i]);
+		if (ts->boost_policies[i])
+			cpufreq_cpu_put(ts->boost_policies[i]);
+	}
+}
+
 static int s3908_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
@@ -659,6 +699,7 @@ static int s3908_probe(struct i2c_client *client)
 	ts->client = client;
 	mutex_init(&ts->lock);
 	INIT_WORK(&ts->recovery, s3908_recover);
+	INIT_DELAYED_WORK(&ts->boost_release, martini_tb_release_fn);
 	i2c_set_clientdata(client, ts);
 	ts->supplies[0].supply = "vdd";
 	ts->supplies[1].supply = "vio";
@@ -715,11 +756,17 @@ static int s3908_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 	ts->input = input;
+	ret = devm_add_action_or_reset(dev, s3908_cleanup, ts);
+	if (ret)
+		return ret;
 	ret = devm_request_threaded_irq(dev, client->irq, NULL, s3908_irq,
 					IRQF_ONESHOT, dev_name(dev), ts);
 	trace_s3908_probe_stage("request-irq", ret, client->irq, 0, 0, 0, 0);
 	if (ret)
 		return dev_err_probe(dev, ret, "touch IRQ\n");
+	ret = martini_tp_proc_init(ts);
+	if (ret)
+		dev_warn(dev, "touchpanel proc interface unavailable: %d\n", ret);
 	dev_info(dev, "TCM application ready: %ux%u, %u contacts\n",
 		 ts->max_x, ts->max_y, ts->max_objects);
 	return 0;

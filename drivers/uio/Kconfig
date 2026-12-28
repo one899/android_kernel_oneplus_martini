@@ -164,4 +164,10 @@ config UIO_DFL
 	    opae-sdk/tools/libopaeuio/
 
 	  If you compile this as a module, it will be called uio_dfl.
+config MARTINI_RMTFS_UIO
+	tristate "OnePlus MT2110 RMTFS UIO shim"
+	default m
+	help
+	  Expose RMTFS shared memory via UIO for martini.
+
 endif

@@ -1049,7 +1049,7 @@ static int __init tri_key_m1120_driver_init_down(void)
 	TRI_KEY_LOG("log %s, res : %d\n", __func__, res);
 	return res;
 }
-late_initcall(tri_key_m1120_driver_init_down);
+module_init(tri_key_m1120_driver_init_down);
 
 static void __exit m1120_driver_exit_down(void)
 {
@@ -1058,3 +1058,5 @@ static void __exit m1120_driver_exit_down(void)
 }
 module_exit(m1120_driver_exit_down);
 
+
+MODULE_LICENSE("GPL");

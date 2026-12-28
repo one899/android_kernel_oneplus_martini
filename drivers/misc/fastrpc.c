@@ -1271,6 +1271,7 @@ static int fastrpc_init_create_static_process_k(struct fastrpc_user *fl,
 	char *name;
 	int err;
 	bool scm_done = false;
+	bool heap_alloc = false;
 	struct {
 		int client_id;
 		u32 namelen;
@@ -1298,6 +1299,7 @@ static int fastrpc_init_create_static_process_k(struct fastrpc_user *fl,
 						&fl->cctx->remote_heap);
 		if (err)
 			goto err_name;
+		heap_alloc = true;
 
 		/* Map if we have any heap VMIDs associated with this ADSP Static Process. */
 		if (fl->cctx->vmcount) {
@@ -1316,9 +1318,12 @@ static int fastrpc_init_create_static_process_k(struct fastrpc_user *fl,
 		}
 	}
 
+	/* MARTINI_FASTRPC_AUDIOPD_PAGESLEN: upstream Linux 6.18.45 fix -
+	 * pass pageslen=1 when sending the newly allocated Audio PD remote heap.
+	 */
 	inbuf.client_id = fl->client_id;
 	inbuf.namelen = init.namelen;
-	inbuf.pageslen = 0;
+	inbuf.pageslen = heap_alloc ? 1 : 0;
 	fl->pd = USER_PD;
 
 	args[0].ptr = (u64)(uintptr_t)&inbuf;
@@ -1329,8 +1334,8 @@ static int fastrpc_init_create_static_process_k(struct fastrpc_user *fl,
 	args[1].length = inbuf.namelen;
 	args[1].fd = -1;
 
-	pages[0].addr = fl->cctx->remote_heap ? fl->cctx->remote_heap->phys : 0;
-	pages[0].size = fl->cctx->remote_heap ? fl->cctx->remote_heap->size : 0;
+	pages[0].addr = heap_alloc ? fl->cctx->remote_heap->phys : 0;
+	pages[0].size = heap_alloc ? fl->cctx->remote_heap->size : 0;
 
 	args[2].ptr = (u64)(uintptr_t) pages;
 	args[2].length = sizeof(*pages);
@@ -1340,6 +1345,11 @@ static int fastrpc_init_create_static_process_k(struct fastrpc_user *fl,
 
 	err = fastrpc_internal_invoke(fl, true, FASTRPC_INIT_HANDLE,
 				      sc, args);
+	pr_info_ratelimited("MARTINI_FASTRPC_STATIC name=%.*s pageslen=%u addr=%#llx size=%#llx cid=%d err=%d\n",
+			    (int)inbuf.namelen, name, inbuf.pageslen,
+			    (unsigned long long)pages[0].addr,
+			    (unsigned long long)pages[0].size,
+			    inbuf.client_id, err);
 	if (err)
 		goto err_invoke;
 
@@ -2130,12 +2140,18 @@ err_invoke:
 	return err;
 }
 
-static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
+static long adsprpc_compat_ioctl(struct file *file, unsigned int cmd,
+                                 unsigned long arg);
+
+static long adsprpc_compat_ioctl(struct file *file, unsigned int cmd, unsigned long arg);
+
+static __maybe_unused long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
 				 unsigned long arg)
 {
 	struct fastrpc_user *fl = (struct fastrpc_user *)file->private_data;
 	char __user *argp = (char __user *)arg;
 	int err;
+	pr_info_ratelimited("MARTINI_FASTRPC_TRACE_ENTRY upstream cmd=%#x\n", cmd);
 
 	switch (cmd) {
 	case FASTRPC_IOCTL_INVOKE:
@@ -2172,7 +2188,12 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
 		err = fastrpc_get_dsp_info(fl, argp);
 		break;
 	default:
-		err = -ENOTTY;
+		/* MARTINI_QTI_IOCTL_ON_MAIN_FASTRPC
+		 * audioadsprpcd opens /dev/fastrpc-adsp but sends the downstream
+		 * QTI 'R' ioctl ABI. Reuse the existing checked compatibility
+		 * adapter before declaring the command unsupported.
+		 */
+		err = adsprpc_compat_ioctl(file, cmd, arg);
 		break;
 	}
 
@@ -2182,8 +2203,10 @@ static long fastrpc_device_ioctl(struct file *file, unsigned int cmd,
 static const struct file_operations fastrpc_fops = {
 	.open = fastrpc_device_open,
 	.release = fastrpc_device_release,
-	.unlocked_ioctl = fastrpc_device_ioctl,
-	.compat_ioctl = fastrpc_device_ioctl,
+	/* MARTINI_QTI_DIRECT_MAIN_FOPS: ColorOS audioadsprpcd uses the
+	 * downstream QTI 'R' ABI on /dev/fastrpc-adsp. */
+	.unlocked_ioctl = adsprpc_compat_ioctl,
+	.compat_ioctl = adsprpc_compat_ioctl,
 };
 
 /* =========================================================================
@@ -2426,6 +2449,7 @@ static long adsprpc_compat_ioctl(struct file *file, unsigned int cmd,
 	struct fastrpc_user *fl = (struct fastrpc_user *)file->private_data;
 	char __user *argp = (char __user *)arg;
 	int err = 0;
+	pr_info_ratelimited("MARTINI_FASTRPC_TRACE_ENTRY compat cmd=%#x\n", cmd);
 
 	switch (cmd) {
 	case QTI_FASTRPC_IOCTL_INVOKE: {
@@ -2460,9 +2484,13 @@ static long adsprpc_compat_ioctl(struct file *file, unsigned int cmd,
 	}
 	case QTI_FASTRPC_IOCTL_INIT: {
 		struct qti_fastrpc_ioctl_init init;
+		int init_ret;
 		if (copy_from_user(&init, argp, sizeof(init)))
 			return -EFAULT;
-		return qti_fastrpc_do_init(fl, &init, 0, 0);
+		init_ret = qti_fastrpc_do_init(fl, &init, 0, 0);
+		pr_info_ratelimited("MARTINI_QTI_INIT_RETURN_TRACE flags=%u filelen=%u memlen=%u ret=%d\n",
+				    init.flags, init.filelen, init.memlen, init_ret);
+		return init_ret;
 	}
 	case QTI_FASTRPC_IOCTL_INIT_ATTRS: {
 		struct qti_fastrpc_ioctl_init_attrs ia;
@@ -2813,7 +2841,7 @@ static int __init martini_msm_subsys_init(void)
 	pr_info("martini_msm_subsys: registered /sys/bus/msm_subsys + /dev/subsys_{adsp,modem,slpi,cdsp}\n");
 	return 0;
 }
-late_initcall(martini_msm_subsys_init);
+/* Called from fastrpc_init() so fastrpc builds cleanly as a loadable module */
 /* END_MARTINI_ADSPRPC_COMPAT */
 
 
@@ -2918,7 +2946,16 @@ static int fastrpc_device_register(struct device *dev, struct fastrpc_channel_ct
 	fdev->secure = is_secured;
 	fdev->cctx = cctx;
 	fdev->miscdev.minor = MISC_DYNAMIC_MINOR;
-	fdev->miscdev.fops = &fastrpc_fops;
+	/* MARTINI_QTI_LEGACY_MAIN_FOPS
+	 * The ColorOS audioadsprpcd opens /dev/fastrpc-adsp and uses the
+	 * downstream QTI ioctl ABI. Route ADSP and SDSP main nodes through the
+	 * existing checked compatibility fops while keeping CDSP and other
+	 * domains on the upstream FastRPC ABI.
+	 */
+	if (!strcmp(domain, "adsp") || !strcmp(domain, "sdsp"))
+		fdev->miscdev.fops = &adsprpc_compat_fops;
+	else
+		fdev->miscdev.fops = &fastrpc_fops;
 	fdev->miscdev.name = devm_kasprintf(dev, GFP_KERNEL, "fastrpc-%s%s",
 					    domain, is_secured ? "-secure" : "");
 	if (!fdev->miscdev.name)
@@ -3191,7 +3228,7 @@ static struct rpmsg_driver fastrpc_driver = {
 	},
 };
 
-static int fastrpc_init(void)
+static int __init fastrpc_init(void)
 {
 	int ret;
 
@@ -3208,6 +3245,7 @@ static int fastrpc_init(void)
 		return ret;
 	}
 
+	martini_msm_subsys_init();
 	return 0;
 }
 module_init(fastrpc_init);

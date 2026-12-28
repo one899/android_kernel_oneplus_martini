@@ -6221,7 +6221,7 @@ module_platform_driver(haptics_driver);
 
 
 #if IS_MODULE(CONFIG_INPUT_QCOM_HV_HAPTICS)
-MODULE_IMPORT_NS(VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver);
+MODULE_IMPORT_NS("VFS_internal_I_am_really_a_filesystem_and_am_NOT_a_driver");
 #endif
 MODULE_DESCRIPTION("Qualcomm Technologies, Inc. High-Voltage Haptics driver");
 MODULE_LICENSE("GPL v2");

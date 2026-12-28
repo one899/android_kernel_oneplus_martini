@@ -670,6 +670,16 @@ config PKVM_IOMMU_TEMPLATE
 
 		Say N here unless you know what you are doing.
 
+config MARTINI_OPLUS_MANIFEST
+	tristate "OnePlus MT2110 ODM procfs manifest links"
+	depends on OF && PROC_FS
+	default m
+
+config OPLUS_TRI_STATE_KEY
+	tristate "OnePlus Tri-State Key and Hall Sensor Drivers"
+	depends on I2C
+	default m
+
 source "drivers/misc/c2port/Kconfig"
 source "drivers/misc/eeprom/Kconfig"
 source "drivers/misc/cb710/Kconfig"
@@ -689,15 +699,16 @@ source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
 
 config NFC_NQ
-	bool "NXP SN100T / QCOM nq-nci NFC controller"
+	tristate "NXP SN100T / QCOM nq-nci NFC controller"
 	depends on I2C
 	help
 	  Support for NXP SN100T / QCOM nq-nci NFC controller (/dev/nq-nci).
 
 
 config OPLUS_GOODIX_OPTICAL_FP
-	bool "Goodix G3S optical under-display fingerprint driver"
+	tristate "Goodix G3S optical under-display fingerprint driver"
 	depends on INPUT && NET
+	depends on DRM_PANEL_SAMSUNG_AMS662ZS01
 	help
 	  Support for Goodix G3S optical fingerprint (/dev/goodix_fp, /proc/fp_id).
 

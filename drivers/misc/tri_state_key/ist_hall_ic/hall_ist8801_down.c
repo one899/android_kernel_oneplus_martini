@@ -1061,7 +1061,7 @@ static int __init ist8801_down_init(void)
 	i2c_add_driver(&ist8801_i2c_down_driver);
 	return 0;
 }
-late_initcall(ist8801_down_init);
+module_init(ist8801_down_init);
 
 static void __exit ist8801_down_exit(void)
 {

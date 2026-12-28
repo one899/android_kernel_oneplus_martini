@@ -1463,3 +1463,6 @@ int oplus_register_hall(const char *name, struct dhall_operations *ops,
 EXPORT_SYMBOL(oplus_register_hall);
 
 
+
+MODULE_LICENSE("GPL");
+MODULE_DESCRIPTION("OnePlus tri-state key core");

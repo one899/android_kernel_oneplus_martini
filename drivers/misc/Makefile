@@ -79,7 +79,7 @@ obj-$(CONFIG_MISC_RP1)		+= rp1/
 obj-$(CONFIG_PKVM_SMC_FILTER)	+= pkvm-smc/
 obj-$(CONFIG_PKVM_IOMMU_TEMPLATE)  += pkvm-iommu-temp/
 
-obj-y += martini-fbprintk.o martini-oplus-manifest.o martini-ice-probe.o
+obj-$(CONFIG_MARTINI_OPLUS_MANIFEST) += martini-oplus-manifest.o
 
 
 obj-$(CONFIG_NFC_NQ) += nq-nci.o
@@ -87,4 +87,4 @@ obj-$(CONFIG_NFC_NQ) += nq-nci.o
 obj-$(CONFIG_OPLUS_GOODIX_OPTICAL_FP) += goodix_optical_fp.o
 
 
-obj-$(CONFIG_I2C) += tri_state_key/
+obj-$(CONFIG_OPLUS_TRI_STATE_KEY) += tri_state_key/

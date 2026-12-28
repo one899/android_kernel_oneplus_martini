@@ -2,6 +2,7 @@
 /* The stock MT2110 ODM image references these procfs links. */
 #include <linux/ctype.h>
 #include <linux/init.h>
+#include <linux/module.h>
 #include <linux/of.h>
 #include <linux/printk.h>
 #include <linux/proc_fs.h>
@@ -86,4 +87,5 @@ remove_version:
 	proc_remove(version);
 	return -ENOMEM;
 }
-arch_initcall(martini_oplus_manifest_init);
+module_init(martini_oplus_manifest_init);
+MODULE_LICENSE("GPL");
