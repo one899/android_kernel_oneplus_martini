@@ -79,6 +79,9 @@ struct pmic_glink_client *devm_pmic_glink_client_alloc(struct device *dev,
 	struct pmic_glink_client *client;
 	struct pmic_glink *pg = dev_get_drvdata(dev->parent);
 
+	if (!pg)
+		return ERR_PTR(-EPROBE_DEFER);
+
 	client = devres_alloc(_devm_pmic_glink_release_client, sizeof(*client), GFP_KERNEL);
 	if (!client)
 		return ERR_PTR(-ENOMEM);

@@ -1002,12 +1002,8 @@ static void dwc3_core_exit(struct dwc3 *dwc)
 	reset_control_assert(dwc->reset);
 }
 
-void martini_probe_note(unsigned int row, const char *stage, const char *name, int ret);
-
 static void martini_usb_note(struct device *dev, const char *step, int result)
 {
-	if (!strncmp(dev_name(dev), "a600000.", sizeof("a600000.") - 1))
-		martini_probe_note(9, step, dev_name(dev), result);
 }
 
 static bool dwc3_core_is_valid(struct dwc3 *dwc)

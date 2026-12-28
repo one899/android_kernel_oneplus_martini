@@ -138,12 +138,8 @@ struct qcom_snps_hsphy {
 	struct phy_override_seq update_seq_cfg[NUM_HSPHY_TUNING_PARAMS];
 };
 
-void martini_probe_note(unsigned int row, const char *stage, const char *name, int ret);
-
 static void martini_usb_note(struct device *dev, const char *step, int result)
 {
-	if (!strncmp(dev_name(dev), "88e3000.", sizeof("88e3000.") - 1))
-		martini_probe_note(8, step, dev_name(dev), result);
 }
 
 static int qcom_snps_hsphy_clk_init(struct qcom_snps_hsphy *hsphy)

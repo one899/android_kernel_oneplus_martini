@@ -331,3 +331,17 @@ out:
 	memzero_explicit(&rsp, sizeof(rsp));
 	return martini_hwkm_result(ctx, ret);
 }
+
+#include <linux/module.h>
+EXPORT_SYMBOL_GPL(martini_hwkm_v1_create);
+EXPORT_SYMBOL_GPL(martini_hwkm_v1_enable);
+EXPORT_SYMBOL_GPL(martini_hwkm_v1_resume_check);
+EXPORT_SYMBOL_GPL(martini_hwkm_v1_publish);
+EXPORT_SYMBOL_GPL(martini_hwkm_v1_disable);
+EXPORT_SYMBOL_GPL(martini_hwkm_v1_failed);
+EXPORT_SYMBOL_GPL(martini_hwkm_v1_slots_supported);
+EXPORT_SYMBOL_GPL(martini_hwkm_v1_evict);
+EXPORT_SYMBOL_GPL(martini_hwkm_v1_program);
+EXPORT_SYMBOL_GPL(martini_hwkm_v1_derive);
+MODULE_DESCRIPTION("OnePlus 9RT SM8350 HWKM v1 helper");
+MODULE_LICENSE("GPL");

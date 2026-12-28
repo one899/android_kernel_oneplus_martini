@@ -775,12 +775,8 @@ static int dwc3_qcom_of_register_core(struct platform_device *pdev)
 	return ret;
 }
 
-void martini_probe_note(unsigned int row, const char *stage, const char *name, int ret);
-
 static void martini_usb_note(struct device *dev, const char *step, int result)
 {
-	if (!strncmp(dev_name(dev), "a6f8800.", sizeof("a6f8800.") - 1))
-		martini_probe_note(7, step, dev_name(dev), result);
 }
 
 static int dwc3_qcom_probe(struct platform_device *pdev)

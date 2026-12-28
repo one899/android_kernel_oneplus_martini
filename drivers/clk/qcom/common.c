@@ -10,6 +10,7 @@
 #include <linux/clk-provider.h>
 #include <linux/interconnect-clk.h>
 #include <linux/pm_runtime.h>
+
 #include <linux/reset-controller.h>
 #include <linux/of.h>
 
@@ -321,6 +322,27 @@ static void qcom_cc_clk_regs_configure(struct device *dev, const struct qcom_cc_
 		data->clk_regs_configure(dev, regmap);
 }
 
+/*
+ * Video firmware can release its boot-enabled CCF references after the
+ * provider has registered. Keep this experiment isolated from DISPCC and
+ * CAMCC, whose consumers have boot-time dependency cycles on martini.
+ */
+static void martini_videocc_sync_state(struct device *dev)
+{
+	int ret;
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0) {
+		dev_warn(dev, "Martini VIDEOCC: retaining boot clocks, resume failed: %d\n",
+			 ret);
+		return;
+	}
+
+	clk_sync_state(dev);
+	pm_runtime_put(dev);
+	dev_info(dev, "Martini VIDEOCC: synchronized boot clocks\n");
+}
+
 int qcom_cc_really_probe(struct device *dev,
 			 const struct qcom_cc_desc *desc, struct regmap *regmap)
 {
@@ -381,6 +403,16 @@ int qcom_cc_really_probe(struct device *dev,
 		scd->scs = desc->gdscs;
 		scd->num = desc->num_gdscs;
 		scd->pd_list = cc->pd_list;
+		if (of_machine_is_compatible("oneplus,martini") &&
+		    of_device_is_compatible(dev->of_node, "qcom,sm8350-videocc")) {
+			ret = dev_set_drv_sync_state(dev,
+						     martini_videocc_sync_state);
+			if (ret)
+				dev_warn(dev,
+					 "Martini VIDEOCC: keeping existing sync callback: %d\n",
+					 ret);
+		}
+
 		ret = gdsc_register(scd, &reset->rcdev, regmap);
 		if (ret)
 			goto put_rpm;

@@ -2635,8 +2635,22 @@ static int qcom_battmgr_probe(struct auxiliary_device *adev,
 			return ret;
 
 		/* ColorOS also opens the fixed /devices/virtual/oplus_chg path. */
-		battmgr->martini_virtual_charger = kobject_create_and_add(
-			"oplus_chg", virtual_device_parent());
+		{
+			struct kobject *virt_kobj = NULL;
+			struct class *tmp_cls = class_create("martini_virt_lookup");
+			if (!IS_ERR(tmp_cls)) {
+				struct device *tmp_dev = device_create(tmp_cls, NULL, 0, NULL, "lookup");
+				if (!IS_ERR(tmp_dev)) {
+					if (tmp_dev->kobj.parent && tmp_dev->kobj.parent->parent)
+						virt_kobj = kobject_get(tmp_dev->kobj.parent->parent);
+					device_destroy(tmp_cls, 0);
+				}
+				class_destroy(tmp_cls);
+			}
+			battmgr->martini_virtual_charger = kobject_create_and_add(
+				"oplus_chg", virt_kobj);
+			kobject_put(virt_kobj);
+		}
 		if (!battmgr->martini_virtual_charger)
 			return -ENOMEM;
 		ret = devm_add_action_or_reset(dev, martini_battmgr_remove_virtual_charger,

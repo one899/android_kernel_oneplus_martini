@@ -1384,12 +1384,8 @@ static const struct irq_chip msm_gpio_irq_chip = {
 				   IRQCHIP_IMMUTABLE),
 };
 
-void martini_probe_note(unsigned int row, const char *stage, const char *name, int ret);
-
 static void tlmm_note(struct msm_pinctrl *pctrl, const char *step, int value)
 {
-	if (of_device_is_compatible(pctrl->dev->of_node, "qcom,sm8350-tlmm"))
-		martini_probe_note(6, "TLMM", step, value);
 }
 
 static int msm_gpio_init(struct msm_pinctrl *pctrl)

@@ -275,7 +275,6 @@ static int unregister_gadget(struct gadget_info *gi)
 	return 0;
 }
 
-void martini_probe_note(unsigned int row, const char *stage, const char *name, int ret);
 
 static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 		const char *page, size_t len)
@@ -312,8 +311,7 @@ static ssize_t gadget_dev_desc_UDC_store(struct config_item *item,
 		martini_gserial_handoff();
 		gi->composite.gadget_driver.udc_name = name;
 		ret = usb_gadget_register_driver(&gi->composite.gadget_driver);
-		martini_probe_note(13, "Gadget bind", name, ret);
-		if (ret) {
+			if (ret) {
 			gi->composite.gadget_driver.udc_name = NULL;
 			goto err;
 		}

@@ -861,3 +861,4 @@ ssize_t qmi_send_indication(struct qmi_handle *qmi, struct sockaddr_qrtr *sq,
 	return rval;
 }
 EXPORT_SYMBOL_GPL(qmi_send_indication);
+MODULE_SOFTDEP("pre: qrtr qrtr_smd qrtr_mhi");

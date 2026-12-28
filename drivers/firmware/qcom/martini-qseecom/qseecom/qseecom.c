@@ -3855,7 +3855,7 @@ exit:
 	return ret;
 }
 
-bool martini_hal_is_keymaster(void);
+static inline bool martini_hal_is_keymaster(void) { return false; }
 
 static int qseecom_send_cmd(struct qseecom_dev_handle *data, void __user *argp)
 {

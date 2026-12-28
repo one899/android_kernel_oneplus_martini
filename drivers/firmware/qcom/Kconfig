@@ -77,9 +77,9 @@ config QCOM_QSEECOM_UEFISECAPP
 endmenu
 
 config MARTINI_QSEECOM
-	bool "OnePlus MT2110 legacy QSEECom"
-	depends on ARM64 && OF && QCOM_SCM=y && QCOM_TZMEM_MODE_SHMBRIDGE
-	depends on ION=y && ION_CMA_HEAP=y
+	tristate "OnePlus MT2110 legacy QSEECom"
+	depends on ARM64 && OF && QCOM_SCM && QCOM_TZMEM_MODE_SHMBRIDGE
+	depends on ION && ION_CMA_HEAP
 	help
 	  Build the native Qualcomm SecureMSM /dev/qseecom driver for martini.
 	  Buffers are restricted to the board's registered ION CMA pools.

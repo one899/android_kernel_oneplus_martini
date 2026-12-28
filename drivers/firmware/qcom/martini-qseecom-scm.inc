@@ -44,3 +44,6 @@ int martini_qseecom_scm_call(u32 id, struct scm_desc *request, bool retry_busy)
 	memcpy(request->ret, res.result, sizeof(request->ret));
 	return ret;
 }
+
+EXPORT_SYMBOL_GPL(martini_qseecom_scm_ready);
+EXPORT_SYMBOL_GPL(martini_qseecom_scm_call);
