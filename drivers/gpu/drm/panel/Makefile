@@ -118,3 +118,4 @@ obj-$(CONFIG_DRM_PANEL_WIDECHIPS_WS2401) += panel-widechips-ws2401.o
 obj-$(CONFIG_DRM_PANEL_XINPENG_XPP055C272) += panel-xinpeng-xpp055c272.o
 obj-$(CONFIG_DRM_PANEL_SAMSUNG_AMS662ZS01) += panel-samsung-ams662zs01.o
 obj-$(CONFIG_DRM_PANEL_SAMSUNG_AMS662ZS01) += martini-ssc-lcd.o
+obj-$(CONFIG_DRM_PANEL_SAMSUNG_AMS643YE01) += panel-samsung-ams643ye01.o

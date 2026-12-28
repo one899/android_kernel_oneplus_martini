@@ -712,6 +712,17 @@ config DRM_PANEL_SAMSUNG_AMS662ZS01
 	select DRM_DISPLAY_DSC_HELPER
 	select DRM_DISPLAY_HELPER
 
+config DRM_PANEL_SAMSUNG_AMS643YE01
+	tristate "Samsung AMS643YE01 panel (Realme GT / cupid20627)"
+	depends on GPIOLIB && OF && REGULATOR
+	depends on DRM_MIPI_DSI && BACKLIGHT_CLASS_DEVICE
+	select DRM_DISPLAY_DSC_HELPER
+	select DRM_DISPLAY_HELPER
+	help
+	  Say Y or M here if you want to enable support for the
+	  Samsung AMS643YE01 FHD+ (1080x2400@60/120Hz) DSC 1.1 CMD mode
+	  AMOLED panel used on Realme GT 5G (RMX2202 / cupid20627).
+
 config DRM_PANEL_SAMSUNG_AMS581VF01
 	tristate "Samsung AMS581VF01 panel"
 	depends on OF
