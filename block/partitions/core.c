@@ -12,7 +12,6 @@
 #include <linux/raid/detect.h>
 #include "check.h"
 
-void martini_partition_seen(struct block_device *part);
 
 static int (*const check_part[])(struct parsed_partitions *) = {
 	/*
@@ -578,8 +577,7 @@ static bool blk_add_partition(struct gendisk *disk,
 	}
 
 	if (state->martini_gpt)
-		martini_partition_seen(part);
-
+	
 	if (IS_BUILTIN(CONFIG_BLK_DEV_MD) &&
 	    (state->parts[p].flags & ADDPART_FLAG_RAID))
 		md_autodetect_dev(part->bd_dev);

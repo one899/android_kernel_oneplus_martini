@@ -51,6 +51,15 @@ static int ion_alloc_fd(struct ion_allocation_data *data,
 	struct dma_buf *dmabuf;
 	int fd;
 
+	/* MARTINI_ION_LEGACY_AUDIO_HEAP_ALIAS: the 5.4 Qualcomm
+	 * audioadsprpcd requests old contiguous heap id 4 (mask 0x10).
+	 * This board exposes the equivalent user_contig CMA pool as id 6.
+	 * Keep the alias local to allocation so heap queries and modern callers
+	 * retain the real board inventory.
+	 */
+	if (data->heap_id_mask == BIT(4))
+		data->heap_id_mask = BIT(6);
+
 	dmabuf = ion_alloc(data->len, data->heap_id_mask, data->flags);
 	if (IS_ERR(dmabuf))
 		return PTR_ERR(dmabuf);
@@ -518,3 +527,13 @@ err_reg:
 	return ret;
 }
 subsys_initcall(ion_device_create);
+
+#include <linux/module.h>
+MODULE_IMPORT_NS("DMA_BUF");
+MODULE_DESCRIPTION("Android ION memory manager");
+MODULE_LICENSE("GPL v2");
+
+struct device *ion_get_misc_dev(void)
+{
+	return internal_dev ? internal_dev->dev.this_device : NULL;
+}

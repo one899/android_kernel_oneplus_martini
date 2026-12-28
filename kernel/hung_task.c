@@ -64,6 +64,7 @@ static int __read_mostly sysctl_hung_task_warnings = 10;
 static int __read_mostly did_panic;
 static bool hung_task_show_lock;
 static bool hung_task_call_panic;
+extern void martini_rawdump_report_hang(const char *tag, bool dump_tasks, bool sync_now);
 static bool hung_task_show_all_bt;
 
 static struct task_struct *watchdog_task;
@@ -311,6 +312,8 @@ static void check_hung_uninterruptible_tasks(unsigned long timeout)
 	if (test_taint(TAINT_DIE) || did_panic)
 		return;
 
+	unsigned long prev_detect_count = sysctl_hung_task_detect_count;
+
 	hung_task_show_lock = false;
 	rcu_read_lock();
 	for_each_process_thread(g, t) {
@@ -337,6 +340,9 @@ static void check_hung_uninterruptible_tasks(unsigned long timeout)
 		hung_task_show_all_bt = false;
 		trigger_all_cpu_backtrace();
 	}
+
+	if (sysctl_hung_task_detect_count != prev_detect_count)
+		martini_rawdump_report_hang("hang-hungtask", true, true);
 
 	if (hung_task_call_panic)
 		panic("hung_task: blocked tasks");

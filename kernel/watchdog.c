@@ -330,6 +330,7 @@ static void lockup_detector_update_enable(void)
 
 #ifdef CONFIG_SMP
 int __read_mostly sysctl_softlockup_all_cpu_backtrace;
+extern void martini_rawdump_report_hang(const char *tag, bool dump_tasks, bool sync_now);
 #endif
 
 static struct cpumask watchdog_allowed_mask __read_mostly;
@@ -849,6 +850,7 @@ static enum hrtimer_restart watchdog_timer_fn(struct hrtimer *hrtimer)
 
 		trace_android_vh_watchdog_timer_softlockup(duration, regs, !!softlockup_panic);
 		add_taint(TAINT_SOFTLOCKUP, LOCKDEP_STILL_OK);
+		martini_rawdump_report_hang("hang-softlockup", true, false);
 		if (softlockup_panic)
 			panic("softlockup: hung tasks");
 	}

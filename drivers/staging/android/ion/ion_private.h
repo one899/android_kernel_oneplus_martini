@@ -55,4 +55,5 @@ extern int ion_heap_cleanup(struct ion_heap *heap);
 
 u64 ion_get_total_heap_bytes(void);
 
+extern struct device *ion_get_misc_dev(void);
 #endif /* _ION_PRIVATE_H */

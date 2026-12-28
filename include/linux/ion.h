@@ -159,7 +159,7 @@ struct ion_dma_buf_attachment {
 	bool mapped:1;
 };
 
-#ifdef CONFIG_ION
+#if IS_ENABLED(CONFIG_ION)
 
 /**
  * __ion_device_add_heap - adds a heap to the ion device
@@ -416,7 +416,7 @@ static inline size_t ion_query_heaps_kernel(struct ion_heap_data *hdata,
 	return 0;
 }
 #endif /* CONFIG_ION */
-#ifdef CONFIG_MARTINI_QSEECOM
+#if IS_ENABLED(CONFIG_MARTINI_QSEECOM)
 bool ion_martini_cma_buffer(struct dma_buf *dmabuf);
 #endif
 #endif /* _ION_KERNEL_H */

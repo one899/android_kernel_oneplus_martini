@@ -628,6 +628,8 @@ static void rcu_check_gp_kthread_expired_fqs_timer(void)
 	}
 }
 
+extern void martini_rawdump_report_hang(const char *tag, bool dump_tasks, bool sync_now);
+
 static void print_other_cpu_stall(unsigned long gp_seq, unsigned long gps)
 {
 	int cpu;
@@ -856,6 +858,8 @@ static void check_cpu_stall(struct rcu_data *rdp)
 			/* They had a few time units to dump stack, so complain. */
 			print_other_cpu_stall(gs2, gps);
 		}
+
+		martini_rawdump_report_hang("hang-rcustall", true, false);
 
 		if (READ_ONCE(rcu_cpu_stall_ftrace_dump))
 			rcu_ftrace_dump(DUMP_ALL);

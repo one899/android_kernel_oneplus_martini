@@ -200,8 +200,13 @@ void ion_buffer_prep_noncached(struct ion_buffer *buffer)
 
 	table = buffer->sg_table;
 
-	for_each_sg(table->sgl, sg, table->orig_nents, i)
-		arch_dma_prep_coherent(sg_page(sg), sg->length);
+	{
+		struct device *dev = ion_get_misc_dev();
+		if (dev)
+			for_each_sg(table->sgl, sg, table->orig_nents, i)
+				dma_sync_single_for_device(dev, page_to_phys(sg_page(sg)),
+							   sg->length, DMA_BIDIRECTIONAL);
+	}
 }
 EXPORT_SYMBOL_GPL(ion_buffer_prep_noncached);
 

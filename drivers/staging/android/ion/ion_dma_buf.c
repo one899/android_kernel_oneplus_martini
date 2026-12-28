@@ -334,7 +334,7 @@ static const struct dma_buf_ops dma_buf_ops = {
 	.get_flags = ion_dma_buf_get_flags,
 };
 
-#ifdef CONFIG_MARTINI_QSEECOM
+#if IS_ENABLED(CONFIG_MARTINI_QSEECOM)
 bool ion_martini_cma_buffer(struct dma_buf *dmabuf)
 {
 	const struct ion_buffer *buffer;
@@ -347,6 +347,7 @@ bool ion_martini_cma_buffer(struct dma_buf *dmabuf)
 	       (buffer->heap->id == 1 || buffer->heap->id == 6 ||
 		buffer->heap->id == 7);
 }
+EXPORT_SYMBOL_GPL(ion_martini_cma_buffer);
 #endif
 
 struct dma_buf *ion_dmabuf_alloc(struct ion_device *dev, size_t len,

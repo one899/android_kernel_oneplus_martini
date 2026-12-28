@@ -24,6 +24,12 @@
 #include <linux/jiffies.h>
 #include <linux/vmalloc.h>
 #include <linux/workqueue.h>
+#include <linux/reboot.h>
+#include <linux/blkdev.h>
+#include <linux/crc32.h>
+#include <linux/file.h>
+#include <linux/timekeeping.h>
+#include <linux/delay.h>
 #include <linux/zlib.h>
 
 #include "internal.h"
@@ -654,6 +660,559 @@ static void decompress_record(struct pstore_record *record,
  * when we are re-scanning the backing store looking to add new
  * error records.
  */
+/*
+ * MARTINI_RAWDUMP_PLATFORM_V2
+ *
+ * 20 MB per slot (6 slots = 120 MB inside 128 MB rawdump /dev/block/sda11).
+ * Includes kept identical to V1 so vmlinux.symvers / KMI stays 100% unchanged.
+ * All-mode hang triggers live in fs/pstore/martini_hang.c.
+ */
+#include <linux/blkdev.h>
+#include <linux/crc32.h>
+#include <linux/file.h>
+#include <linux/reboot.h>
+#include <linux/timekeeping.h>
+#include <linux/delay.h>
+
+#define MARTINI_RAWDUMP_MAGIC "MRTNRD02"
+#define MARTINI_RAWDUMP_VERSION 2
+#define MARTINI_RAWDUMP_BASE 0x10000ULL
+#define MARTINI_RAWDUMP_SLOT_SIZE (20ULL * 1024 * 1024)
+#define MARTINI_RAWDUMP_SLOT_COUNT 6
+#define MARTINI_RAWDUMP_PARTITION_SIZE (128ULL * 1024 * 1024)
+#define MARTINI_RAWDUMP_HEADER_SIZE 144
+#define MARTINI_RAWDUMP_MAX_PAYLOAD \
+	(MARTINI_RAWDUMP_SLOT_SIZE - MARTINI_RAWDUMP_HEADER_SIZE)
+#define MARTINI_RAWDUMP_SNAPSHOT_SIZE MARTINI_RAWDUMP_MAX_PAYLOAD
+#define MARTINI_RAWDUMP_MAX_QUEUE 4
+#define MARTINI_RAWDUMP_FLAG_COMPRESSED BIT(0)
+#define MARTINI_RAWDUMP_FLAG_ECC_NOTICE BIT(1)
+
+struct martini_rawdump_header {
+	char magic[8];
+	__le32 version;
+	__le32 header_size;
+	__le64 sequence;
+	__le64 timestamp_seconds;
+	__le64 pstore_id;
+	__le32 pstore_type;
+	__le32 pstore_reason;
+	__le64 payload_size;
+	__le64 payload_offset;
+	__le32 payload_crc32;
+	__le32 flags;
+	char name[32];
+	char reserved[40];
+} __packed;
+
+struct martini_rawdump_snapshot {
+	struct list_head list;
+	time64_t timestamp_seconds;
+	u64 pstore_id;
+	u32 pstore_type;
+	u32 pstore_reason;
+	u32 flags;
+	u32 crc32;
+	size_t size;
+	char name[32];
+	u8 data[];
+};
+
+static DEFINE_MUTEX(martini_rawdump_queue_lock);
+static DEFINE_MUTEX(martini_rawdump_io_lock);
+static LIST_HEAD(martini_rawdump_queue);
+static unsigned int martini_rawdump_queue_count;
+static unsigned int martini_rawdump_attempts;
+static int martini_rawdump_holder;
+static dev_t martini_rawdump_dev;
+static bool martini_rawdump_no_retry;
+static bool martini_rawdump_on_reboot = true;
+module_param(martini_rawdump_on_reboot, bool, 0600);
+MODULE_PARM_DESC(martini_rawdump_on_reboot,
+		 "Export a tail kmsg snapshot to rawdump on clean reboot/poweroff");
+
+static void martini_rawdump_export_work(struct work_struct *work);
+static DECLARE_DELAYED_WORK(martini_rawdump_work, martini_rawdump_export_work);
+
+static void martini_rawdump_free_snapshot(
+		struct martini_rawdump_snapshot *snapshot)
+{
+	if (snapshot)
+		kvfree(snapshot);
+}
+
+static bool martini_rawdump_queue_has_records(void)
+{
+	bool has_records;
+
+	guard(mutex)(&martini_rawdump_queue_lock);
+	has_records = !list_empty(&martini_rawdump_queue);
+	return has_records;
+}
+
+static struct martini_rawdump_snapshot *martini_rawdump_pop_snapshot(void)
+{
+	struct martini_rawdump_snapshot *snapshot = NULL;
+
+	scoped_guard(mutex, &martini_rawdump_queue_lock) {
+		if (!list_empty(&martini_rawdump_queue)) {
+			snapshot = list_first_entry(&martini_rawdump_queue,
+						    struct martini_rawdump_snapshot, list);
+			list_del_init(&snapshot->list);
+			martini_rawdump_queue_count--;
+		}
+	}
+
+	return snapshot;
+}
+
+static void martini_rawdump_requeue_snapshot(
+		struct martini_rawdump_snapshot *snapshot)
+{
+	if (!snapshot)
+		return;
+
+	scoped_guard(mutex, &martini_rawdump_queue_lock) {
+		list_add(&snapshot->list, &martini_rawdump_queue);
+		martini_rawdump_queue_count++;
+	}
+}
+
+static void martini_rawdump_enqueue_snapshot(
+		struct martini_rawdump_snapshot *snapshot)
+{
+	scoped_guard(mutex, &martini_rawdump_queue_lock) {
+		if (martini_rawdump_queue_count >= MARTINI_RAWDUMP_MAX_QUEUE) {
+			struct martini_rawdump_snapshot *oldest;
+
+			oldest = list_first_entry(&martini_rawdump_queue,
+						  struct martini_rawdump_snapshot, list);
+			list_del(&oldest->list);
+			martini_rawdump_queue_count--;
+			martini_rawdump_free_snapshot(oldest);
+		}
+		list_add_tail(&snapshot->list, &martini_rawdump_queue);
+		martini_rawdump_queue_count++;
+	}
+}
+
+/* Called by pstore_get_backend_records() while psi->read_mutex is held. */
+static void martini_rawdump_queue_record(const struct pstore_record *record)
+{
+	struct martini_rawdump_snapshot *snapshot;
+	size_t total_size, copy_size, offset;
+
+	if (!record->buf ||
+	    (record->type != PSTORE_TYPE_DMESG &&
+	     record->type != PSTORE_TYPE_CONSOLE &&
+	     record->type != PSTORE_TYPE_PMSG))
+		return;
+	if (record->size > SIZE_MAX - record->ecc_notice_size)
+		return;
+	total_size = record->size + record->ecc_notice_size;
+	if (!total_size)
+		return;
+
+	copy_size = min_t(size_t, total_size, MARTINI_RAWDUMP_MAX_PAYLOAD);
+	offset = total_size - copy_size;
+	snapshot = kvzalloc(struct_size(snapshot, data, copy_size), GFP_KERNEL);
+	if (!snapshot)
+		return;
+	INIT_LIST_HEAD(&snapshot->list);
+	snapshot->timestamp_seconds = record->time.tv_sec;
+	snapshot->pstore_id = record->id;
+	snapshot->pstore_type = record->type;
+	snapshot->pstore_reason = record->reason;
+	snapshot->flags = (record->compressed ? MARTINI_RAWDUMP_FLAG_COMPRESSED : 0) |
+		(record->ecc_notice_size ? MARTINI_RAWDUMP_FLAG_ECC_NOTICE : 0);
+	snapshot->size = copy_size;
+	strscpy(snapshot->name, record->psi && record->psi->name ?
+		record->psi->name : "ramoops", sizeof(snapshot->name));
+	memcpy(snapshot->data, (const u8 *)record->buf + offset, copy_size);
+	snapshot->crc32 = crc32_le(~0U, snapshot->data, copy_size) ^ ~0U;
+	pr_info("MARTINI_RAWDUMP: queued type=%u id=%llu reason=%u name=%s size=%zu crc=%#x\n",
+		snapshot->pstore_type, snapshot->pstore_id,
+		snapshot->pstore_reason, snapshot->name,
+		snapshot->size, snapshot->crc32);
+
+	martini_rawdump_enqueue_snapshot(snapshot);
+	schedule_delayed_work(&martini_rawdump_work, 30 * HZ);
+}
+
+static struct file *martini_rawdump_open(void)
+{
+	struct file *file = ERR_PTR(-ENODEV);
+	blk_mode_t mode = BLK_OPEN_READ | BLK_OPEN_WRITE |
+		BLK_OPEN_RESTRICT_WRITES;
+
+	if (martini_rawdump_dev)
+		file = bdev_file_open_by_dev(martini_rawdump_dev, mode,
+					     &martini_rawdump_holder, NULL);
+	if (IS_ERR(file))
+		file = bdev_file_open_by_path("/dev/block/by-name/rawdump", mode,
+					      &martini_rawdump_holder, NULL);
+	if (IS_ERR(file))
+		file = bdev_file_open_by_path("/dev/block/sda11", mode,
+					      &martini_rawdump_holder, NULL);
+	if (IS_ERR(file))
+		return file;
+
+	if (bdev_nr_bytes(file_bdev(file)) != MARTINI_RAWDUMP_PARTITION_SIZE) {
+		pr_err("MARTINI_RAWDUMP: unexpected partition size %lld\n",
+		       bdev_nr_bytes(file_bdev(file)));
+		fput(file);
+		return ERR_PTR(-EINVAL);
+	}
+	if (!file_bdev(file)->bd_meta_info ||
+	    strcmp((const char *)file_bdev(file)->bd_meta_info->volname, "rawdump")) {
+		pr_err("MARTINI_RAWDUMP: unexpected partition label %s\n",
+		       file_bdev(file)->bd_meta_info ?
+		       (const char *)file_bdev(file)->bd_meta_info->volname :
+		       "(none)");
+		fput(file);
+		return ERR_PTR(-EINVAL);
+	}
+	martini_rawdump_dev = file_bdev(file)->bd_dev;
+	return file;
+}
+
+static bool martini_rawdump_header_valid(
+		const struct martini_rawdump_header *header)
+{
+	u64 payload_size = le64_to_cpu(header->payload_size);
+	u64 payload_offset = le64_to_cpu(header->payload_offset);
+
+	if (memcmp(header->magic, MARTINI_RAWDUMP_MAGIC, 8))
+		return false;
+	if (le32_to_cpu(header->version) != MARTINI_RAWDUMP_VERSION ||
+	    le32_to_cpu(header->header_size) != MARTINI_RAWDUMP_HEADER_SIZE)
+		return false;
+	if (payload_offset != MARTINI_RAWDUMP_HEADER_SIZE ||
+	    payload_size > MARTINI_RAWDUMP_MAX_PAYLOAD ||
+	    payload_offset + payload_size > MARTINI_RAWDUMP_SLOT_SIZE)
+		return false;
+	return true;
+}
+
+static int martini_rawdump_payload_crc(struct file *file, unsigned int slot,
+				       const struct martini_rawdump_header *header)
+{
+	u8 *buffer;
+	loff_t pos;
+	u64 remaining;
+	u32 crc = ~0U;
+	int ret = 0;
+
+	buffer = kmalloc(64 * 1024, GFP_KERNEL);
+	if (!buffer)
+		return -ENOMEM;
+	pos = MARTINI_RAWDUMP_BASE + (u64)slot * MARTINI_RAWDUMP_SLOT_SIZE +
+		le64_to_cpu(header->payload_offset);
+	remaining = le64_to_cpu(header->payload_size);
+	while (remaining) {
+		size_t want = min_t(u64, remaining, 64 * 1024);
+		ssize_t got = kernel_read(file, buffer, want, &pos);
+
+		if (got != want) {
+			ret = got < 0 ? (int)got : -EIO;
+			goto out;
+		}
+		crc = crc32_le(crc, buffer, got);
+		remaining -= got;
+	}
+	if ((crc ^ ~0U) != le32_to_cpu(header->payload_crc32))
+		ret = -EBADMSG;
+out:
+	kfree(buffer);
+	return ret;
+}
+
+static bool martini_rawdump_record_exists(struct file *file,
+					  const struct martini_rawdump_snapshot *snapshot)
+{
+	struct martini_rawdump_header header;
+	unsigned int slot;
+
+	for (slot = 0; slot < MARTINI_RAWDUMP_SLOT_COUNT; slot++) {
+		loff_t pos = MARTINI_RAWDUMP_BASE +
+			(u64)slot * MARTINI_RAWDUMP_SLOT_SIZE;
+		ssize_t got = kernel_read(file, &header, sizeof(header), &pos);
+
+		if (got != sizeof(header) || !martini_rawdump_header_valid(&header))
+			continue;
+		if (le64_to_cpu(header.pstore_id) != snapshot->pstore_id ||
+		    le32_to_cpu(header.pstore_type) != snapshot->pstore_type ||
+		    le64_to_cpu(header.payload_size) != snapshot->size ||
+		    le32_to_cpu(header.payload_crc32) != snapshot->crc32)
+			continue;
+		if (strncmp(header.name, snapshot->name, sizeof(header.name)))
+			continue;
+		if (martini_rawdump_payload_crc(file, slot, &header))
+			continue;
+		return true;
+	}
+	return false;
+}
+
+static u64 martini_rawdump_find_next_slot(struct file *file,
+					  unsigned int *slot_out)
+{
+	struct martini_rawdump_header header;
+	u64 highest = 0;
+	unsigned int next = 0;
+	unsigned int slot;
+	bool found = false;
+
+	for (slot = 0; slot < MARTINI_RAWDUMP_SLOT_COUNT; slot++) {
+		loff_t pos = MARTINI_RAWDUMP_BASE +
+			(u64)slot * MARTINI_RAWDUMP_SLOT_SIZE;
+		ssize_t got = kernel_read(file, &header, sizeof(header), &pos);
+
+		if (got != sizeof(header) || !martini_rawdump_header_valid(&header))
+			continue;
+		if (martini_rawdump_payload_crc(file, slot, &header))
+			continue;
+		if (!found || le64_to_cpu(header.sequence) >= highest) {
+			highest = le64_to_cpu(header.sequence);
+			next = (slot + 1) % MARTINI_RAWDUMP_SLOT_COUNT;
+			found = true;
+		}
+	}
+	*slot_out = next;
+	return found ? highest + 1 : 1;
+}
+
+static int martini_rawdump_write_snapshot(struct file *file,
+					  const struct martini_rawdump_snapshot *snapshot,
+					  u64 sequence, unsigned int slot)
+{
+	struct martini_rawdump_header header;
+	loff_t payload_pos, header_pos;
+	ssize_t written;
+	int ret;
+
+	if (!snapshot->size || snapshot->size > MARTINI_RAWDUMP_MAX_PAYLOAD ||
+	    slot >= MARTINI_RAWDUMP_SLOT_COUNT)
+		return -EINVAL;
+
+	payload_pos = MARTINI_RAWDUMP_BASE +
+		(u64)slot * MARTINI_RAWDUMP_SLOT_SIZE + MARTINI_RAWDUMP_HEADER_SIZE;
+	written = kernel_write(file, snapshot->data, snapshot->size, &payload_pos);
+	if (written != snapshot->size)
+		return written < 0 ? (int)written : -EIO;
+	ret = vfs_fsync(file, 1);
+	if (ret)
+		return ret;
+
+	memset(&header, 0, sizeof(header));
+	memcpy(header.magic, MARTINI_RAWDUMP_MAGIC, 8);
+	header.version = cpu_to_le32(MARTINI_RAWDUMP_VERSION);
+	header.header_size = cpu_to_le32(MARTINI_RAWDUMP_HEADER_SIZE);
+	header.sequence = cpu_to_le64(sequence);
+	header.timestamp_seconds = cpu_to_le64(snapshot->timestamp_seconds ?: ktime_get_real_seconds());
+	header.pstore_id = cpu_to_le64(snapshot->pstore_id);
+	header.pstore_type = cpu_to_le32(snapshot->pstore_type);
+	header.pstore_reason = cpu_to_le32(snapshot->pstore_reason);
+	header.payload_size = cpu_to_le64(snapshot->size);
+	header.payload_offset = cpu_to_le64(MARTINI_RAWDUMP_HEADER_SIZE);
+	header.payload_crc32 = cpu_to_le32(snapshot->crc32);
+	header.flags = cpu_to_le32(snapshot->flags);
+	strscpy(header.name, snapshot->name, sizeof(header.name));
+
+	/* Commit the header last. Partial payloads are ignored after reboot. */
+	header_pos = MARTINI_RAWDUMP_BASE + (u64)slot * MARTINI_RAWDUMP_SLOT_SIZE;
+	written = kernel_write(file, &header, sizeof(header), &header_pos);
+	if (written != sizeof(header))
+		return written < 0 ? (int)written : -EIO;
+	return vfs_fsync(file, 1);
+}
+
+static int martini_rawdump_drain_queue(bool allow_retry)
+{
+	struct file *file;
+	struct martini_rawdump_snapshot *snapshot;
+	unsigned int slot;
+	u64 sequence;
+	int ret = 0;
+
+	guard(mutex)(&martini_rawdump_io_lock);
+	if (!martini_rawdump_queue_has_records())
+		return 0;
+	file = martini_rawdump_open();
+	if (IS_ERR(file)) {
+		ret = PTR_ERR(file);
+		pr_info("MARTINI_RAWDUMP: block open failed rc=%d\n", ret);
+		if (allow_retry && ++martini_rawdump_attempts < 24)
+			schedule_delayed_work(&martini_rawdump_work, 10 * HZ);
+		return ret;
+	}
+	martini_rawdump_attempts = 0;
+	sequence = martini_rawdump_find_next_slot(file, &slot);
+
+	while ((snapshot = martini_rawdump_pop_snapshot())) {
+		if (martini_rawdump_record_exists(file, snapshot)) {
+			pr_info("MARTINI_RAWDUMP: duplicate id=%llu type=%u name=%s crc=%#x skipped\n",
+				snapshot->pstore_id, snapshot->pstore_type,
+				snapshot->name, snapshot->crc32);
+			martini_rawdump_free_snapshot(snapshot);
+			continue;
+		}
+		ret = martini_rawdump_write_snapshot(file, snapshot, sequence, slot);
+		if (ret) {
+			pr_err("MARTINI_RAWDUMP: write failed slot=%u rc=%d\n",
+			       slot, ret);
+			martini_rawdump_requeue_snapshot(snapshot);
+			break;
+		}
+		pr_info("MARTINI_RAWDUMP: wrote seq=%llu slot=%u name=%s size=%zu crc=%#x\n",
+			sequence, slot, snapshot->name, snapshot->size,
+			snapshot->crc32);
+		sequence++;
+		slot = (slot + 1) % MARTINI_RAWDUMP_SLOT_COUNT;
+		martini_rawdump_free_snapshot(snapshot);
+	}
+	fput(file);
+	if (allow_retry && martini_rawdump_queue_has_records())
+		schedule_delayed_work(&martini_rawdump_work, 10 * HZ);
+	return ret;
+}
+
+static void martini_rawdump_export_work(struct work_struct *work)
+{
+	if (!martini_rawdump_dev && !martini_rawdump_queue_has_records()) {
+		guard(mutex)(&martini_rawdump_io_lock);
+		if (!martini_rawdump_dev) {
+			struct file *file = martini_rawdump_open();
+
+			if (!IS_ERR(file)) {
+				pr_info("MARTINI_RAWDUMP: cached rawdump dev %u:%u (v2 20MB x 6)\n",
+					MAJOR(martini_rawdump_dev),
+					MINOR(martini_rawdump_dev));
+				fput(file);
+			} else if (!martini_rawdump_no_retry &&
+				   ++martini_rawdump_attempts < 24) {
+				schedule_delayed_work(&martini_rawdump_work, 10 * HZ);
+			}
+		}
+		return;
+	}
+	martini_rawdump_drain_queue(!martini_rawdump_no_retry);
+}
+
+int martini_rawdump_capture_kmsg(u32 reason, const char *name, bool sync_flush);
+int martini_rawdump_capture_kmsg(u32 reason, const char *name, bool sync_flush)
+{
+	struct martini_rawdump_snapshot *snapshot;
+	struct kmsg_dump_iter iter;
+	size_t len = 0;
+
+	snapshot = kvzalloc(struct_size(snapshot, data, MARTINI_RAWDUMP_SNAPSHOT_SIZE),
+			    GFP_KERNEL);
+	if (!snapshot)
+		return -ENOMEM;
+
+	kmsg_dump_rewind(&iter);
+	kmsg_dump_get_buffer(&iter, true, (char *)snapshot->data,
+			     MARTINI_RAWDUMP_SNAPSHOT_SIZE, &len);
+	if (!len) {
+		martini_rawdump_free_snapshot(snapshot);
+		return -ENODATA;
+	}
+
+	INIT_LIST_HEAD(&snapshot->list);
+	snapshot->timestamp_seconds = ktime_get_real_seconds();
+	snapshot->pstore_id = 0;
+	snapshot->pstore_type = PSTORE_TYPE_DMESG;
+	snapshot->pstore_reason = reason;
+	snapshot->flags = 0;
+	snapshot->size = len;
+	strscpy(snapshot->name, name, sizeof(snapshot->name));
+	snapshot->crc32 = crc32_le(~0U, snapshot->data, len) ^ ~0U;
+	pr_info("MARTINI_RAWDUMP: queued type=%u id=%llu reason=%u name=%s size=%zu crc=%#x\n",
+		snapshot->pstore_type, snapshot->pstore_id,
+		snapshot->pstore_reason, snapshot->name,
+		snapshot->size, snapshot->crc32);
+
+	martini_rawdump_enqueue_snapshot(snapshot);
+	if (sync_flush)
+		return martini_rawdump_drain_queue(false);
+	mod_delayed_work(system_wq, &martini_rawdump_work, 0);
+	return 0;
+}
+
+static int martini_rawdump_snapshot_set(const char *val,
+					const struct kernel_param *kp)
+{
+	char label[32] = "snapshot-kmsg-0";
+	char clean[24];
+	size_t i = 0;
+
+	if (!val)
+		return -EINVAL;
+	while (*val == ' ' || *val == '\t' || *val == '\n' || *val == '\r')
+		val++;
+	if (!*val || (*val == '0' && (val[1] == '\0' || val[1] == '\n' || val[1] == '\r')))
+		return 0;
+	if (!(*val == '1' && (val[1] == '\0' || val[1] == '\n' || val[1] == '\r'))) {
+		while (*val && i < sizeof(clean) - 1) {
+			char c = *val++;
+
+			if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			    (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.')
+				clean[i++] = c;
+			else if (c == '\n' || c == '\r' || c == ' ')
+				break;
+		}
+		clean[i] = '\0';
+		if (i > 0)
+			snprintf(label, sizeof(label), "snap-%s", clean);
+	}
+	return martini_rawdump_capture_kmsg(KMSG_DUMP_EMERG, label, true);
+}
+
+static int martini_rawdump_snapshot_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "ready-v2-20mb\n");
+}
+
+static const struct kernel_param_ops martini_rawdump_snapshot_ops = {
+	.set = martini_rawdump_snapshot_set,
+	.get = martini_rawdump_snapshot_get,
+};
+module_param_cb(martini_rawdump_snapshot, &martini_rawdump_snapshot_ops, NULL, 0600);
+MODULE_PARM_DESC(martini_rawdump_snapshot,
+		 "Write 1 or a tag to synchronously export live kmsg tail (up to 20MB) to rawdump");
+
+static int martini_rawdump_reboot_notify(struct notifier_block *nb,
+					 unsigned long action, void *data)
+{
+	if (!martini_rawdump_on_reboot)
+		return NOTIFY_DONE;
+	if (action != SYS_RESTART && action != SYS_POWER_OFF)
+		return NOTIFY_DONE;
+	martini_rawdump_no_retry = true;
+	if (!martini_rawdump_capture_kmsg(KMSG_DUMP_SHUTDOWN,
+					  action == SYS_POWER_OFF ?
+					  "poweroff-kmsg-0" : "reboot-kmsg-0",
+					  false))
+		flush_delayed_work(&martini_rawdump_work);
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block martini_rawdump_reboot_nb = {
+	.notifier_call = martini_rawdump_reboot_notify,
+	.priority = 0,
+};
+
+static int __init martini_rawdump_init(void)
+{
+	schedule_delayed_work(&martini_rawdump_work, 20 * HZ);
+	return register_reboot_notifier(&martini_rawdump_reboot_nb);
+}
+late_initcall(martini_rawdump_init);
+
+/* MARTINI_RAWDUMP_PLATFORM_END */
+
 void pstore_get_backend_records(struct pstore_info *psi,
 				struct dentry *root, int quiet)
 {
@@ -699,6 +1258,7 @@ void pstore_get_backend_records(struct pstore_info *psi,
 		}
 
 		decompress_record(record, &zstream);
+		martini_rawdump_queue_record(record);
 		rc = pstore_mkfile(root, record);
 		if (rc) {
 			/* pstore_mkfile() did not take record, so free it. */

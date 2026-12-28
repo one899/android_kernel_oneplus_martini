@@ -536,7 +536,7 @@ void __exit pstore_exit_fs(void)
 #define MARTINI_PSTORE_DUMP_LIMIT (64U * 1024U)
 #define MARTINI_PSTORE_MAX_RECORDS 16
 
-static int __init martini_pstore_dump_last_boot(void)
+static int __init __maybe_unused martini_pstore_dump_last_boot(void)
 {
 	struct pstore_record record;
 	void __iomem *checkpoint = ioremap(0xe9cb7000, 16);
@@ -624,5 +624,3 @@ static int __init martini_pstore_dump_last_boot(void)
 		record_count - 1);
 	return 0;
 }
-late_initcall_sync(martini_pstore_dump_last_boot);
-

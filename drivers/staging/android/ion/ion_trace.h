@@ -11,18 +11,13 @@
 #if !defined(_ION_TRACE_H) || defined(TRACE_HEADER_MULTI_READ)
 #define _ION_TRACE_H
 
+#include <linux/hash.h>
 #include <linux/tracepoint.h>
 
 #ifndef __ION_PTR_TO_HASHVAL
 static unsigned int __maybe_unused __ion_ptr_to_hash(const void *ptr)
 {
-	unsigned long hashval;
-
-	if (ptr_to_hashval(ptr, &hashval))
-		return 0;
-
-	/* The hashed value is only 32-bit */
-	return (unsigned int)hashval;
+	return (unsigned int)hash_ptr(ptr, 32);
 }
 
 #define __ION_PTR_TO_HASHVAL
