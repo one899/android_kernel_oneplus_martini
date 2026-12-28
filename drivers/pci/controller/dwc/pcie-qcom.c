@@ -301,6 +301,7 @@ struct qcom_pcie {
 	u32 pme_saved_mask;
 	u16 pme_cap;
 	bool pme_armed;
+	bool icc_cpu_disabled;
 };
 
 #define to_qcom_pcie(x)		dev_get_drvdata((x)->dev)
@@ -1845,6 +1846,9 @@ static irqreturn_t qcom_pcie_pme_irq(int irq, void *data)
 {
 	struct qcom_pcie *pcie = data;
 
+	if (!pcie->pme_armed || pcie->suspended || pcie->icc_cpu_disabled)
+		return IRQ_NONE;
+
 	if (!qcom_pcie_ack_pme(pcie))
 		return IRQ_NONE;
 
@@ -2234,13 +2238,18 @@ static int qcom_pcie_suspend_noirq(struct device *dev)
 	 * S2RAM and a non-active CPU-PCIe interconnect path may lead to NoC
 	 * error.
 	 */
-	if (pm_suspend_target_state != PM_SUSPEND_MEM) {
+	if (pcie->suspended && pm_suspend_target_state != PM_SUSPEND_MEM &&
+	    pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
 		ret = icc_disable(pcie->icc_cpu);
 		if (ret)
 			dev_err(dev, "Failed to disable CPU-PCIe interconnect path: %d\n", ret);
+		else
+			pcie->icc_cpu_disabled = true;
 
 		if (pcie->use_pm_opp)
 			dev_pm_opp_set_opp(pcie->pci->dev, NULL);
+	} else if (!pcie->suspended && pm_suspend_target_state == PM_SUSPEND_TO_IDLE) {
+		dev_info_once(dev, "Martini PCIe: keeping icc_cpu active in s2idle\n");
 	}
 	return ret;
 }
@@ -2254,12 +2263,13 @@ static int qcom_pcie_resume_noirq(struct device *dev)
 	if (!pcie)
 		return 0;
 
-	if (pm_suspend_target_state != PM_SUSPEND_MEM) {
+	if (pcie->icc_cpu_disabled) {
 		ret = icc_enable(pcie->icc_cpu);
 		if (ret) {
 			dev_err(dev, "Failed to enable CPU-PCIe interconnect path: %d\n", ret);
 			return ret;
 		}
+		pcie->icc_cpu_disabled = false;
 	}
 
 	if (pcie->suspended) {
