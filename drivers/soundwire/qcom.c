@@ -10,6 +10,7 @@
 #include <linux/debugfs.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
+#include <linux/of_platform.h>
 #include <linux/pm_runtime.h>
 #include <linux/regmap.h>
 #include <linux/reset.h>
@@ -1630,6 +1631,29 @@ static int qcom_swrm_probe(struct platform_device *pdev)
 	dev_dbg(dev, "Qualcomm Soundwire controller v%x.%x.%x registered\n",
 		(ctrl->version >> 24) & 0xff, (ctrl->version >> 16) & 0xff,
 		ctrl->version & 0xffff);
+
+	/* MARTINI_R478_SWRM_PM_LINK: prevent AB-BA deadlock between swrm_runtime_resume (clk_prepare_lock) and tx_macro_runtime_resume */
+	{
+		struct device_node *clk_np = of_parse_phandle(dev->of_node, "clocks", 0);
+
+		if (clk_np) {
+			struct platform_device *clk_pdev = of_find_device_by_node(clk_np);
+
+			of_node_put(clk_np);
+			if (clk_pdev) {
+				if (device_link_add(dev, &clk_pdev->dev,
+						    DL_FLAG_PM_RUNTIME |
+						    DL_FLAG_RPM_ACTIVE |
+						    DL_FLAG_AUTOREMOVE_CONSUMER))
+					dev_info(dev, "swrm: added PM runtime link to %s\n",
+						 dev_name(&clk_pdev->dev));
+				else
+					dev_warn(dev, "swrm: failed to add PM link to %s\n",
+						 dev_name(&clk_pdev->dev));
+				put_device(&clk_pdev->dev);
+			}
+		}
+	}
 
 	pm_runtime_set_autosuspend_delay(dev, 3000);
 	pm_runtime_use_autosuspend(dev);
