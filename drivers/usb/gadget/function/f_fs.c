@@ -2451,6 +2451,9 @@ static int ffs_func_eps_enable(struct ffs_function *func)
 		++epfile;
 	}
 
+	if (!ret && ffs->adb_wakeup)
+		__pm_stay_awake(ffs->adb_wakeup);
+
 	wake_up_interruptible(&ffs->wait);
 done:
 	spin_unlock_irqrestore(&func->ffs->eps_lock, flags);
@@ -3881,12 +3884,18 @@ static bool ffs_func_req_match(struct usb_function *f,
 
 static void ffs_func_suspend(struct usb_function *f)
 {
-	ffs_event_add(ffs_func_from_usb(f)->ffs, FUNCTIONFS_SUSPEND);
+	struct ffs_data *ffs = ffs_func_from_usb(f)->ffs;
+
+	__pm_relax(ffs->adb_wakeup);
+	ffs_event_add(ffs, FUNCTIONFS_SUSPEND);
 }
 
 static void ffs_func_resume(struct usb_function *f)
 {
-	ffs_event_add(ffs_func_from_usb(f)->ffs, FUNCTIONFS_RESUME);
+	struct ffs_data *ffs = ffs_func_from_usb(f)->ffs;
+
+	__pm_stay_awake(ffs->adb_wakeup);
+	ffs_event_add(ffs, FUNCTIONFS_RESUME);
 }
 
 
