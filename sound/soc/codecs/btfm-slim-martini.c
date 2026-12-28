@@ -48,6 +48,7 @@ struct btfm_slim_priv {
 	u32 rx_ch;
 	u32 tx_ch;
 	u32 sample_rate;
+	u8 rx_port_num; /* MARTINI_BTFM_RX_A2P_PORT */
 	int bt_soc_status;
 	int feedback_ch_setting;
 	bool rx_active;
@@ -227,8 +228,9 @@ static int btfm_dai_prepare(struct snd_pcm_substream *substream,
 			ret = 0;
 			goto out;
 		}
-		port_num = (dai->id == BTFM_DAI_SPLIT_A2DP_RX) ?
+		port_num = (dai->id == BTFM_DAI_SPLIT_A2DP_RX || priv->sample_rate >= 44100) ?
 			   SLAVE_SB_PGD_PORT_RX_A2P : SLAVE_SB_PGD_PORT_RX_SCO;
+		priv->rx_port_num = port_num;
 		ch = priv->rx_ch ? priv->rx_ch : 157;
 		stream_p = &priv->rx_stream;
 	} else {
@@ -302,8 +304,9 @@ static void btfm_dai_shutdown(struct snd_pcm_substream *substream,
 
 	mutex_lock(&priv->lock);
 	if (is_rx && priv->rx_active) {
-		port_num = (dai->id == BTFM_DAI_SPLIT_A2DP_RX) ?
-			   SLAVE_SB_PGD_PORT_RX_A2P : SLAVE_SB_PGD_PORT_RX_SCO;
+		port_num = priv->rx_port_num ? priv->rx_port_num :
+			   ((dai->id == BTFM_DAI_SPLIT_A2DP_RX) ?
+			    SLAVE_SB_PGD_PORT_RX_A2P : SLAVE_SB_PGD_PORT_RX_SCO);
 		if (priv->rx_stream) {
 			slim_stream_disable(priv->rx_stream);
 			slim_stream_unprepare(priv->rx_stream);

@@ -101,6 +101,9 @@ static int q6core_callback(struct apr_device *adev, struct apr_resp_pkt *data)
 			break;
 		case AVCS_CMD_LOAD_MODULES:
 		case AVCS_CMD_UNLOAD_MODULES:
+			if (result->status) /* MARTINI_AVCS_STATUS_LOG */
+				dev_warn(&adev->dev, "AVCS op=0x%x status=0x%x\n",
+					 result->opcode, result->status);
 			core->mod_status = result->status ? -EIO : 0;
 			core->resp_received = true;
 			break;

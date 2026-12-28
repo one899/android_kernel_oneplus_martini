@@ -64,8 +64,17 @@ u32 q6afe_bt_a2dp_get_sample_rate(u32 fallback_rate)
 	u32 fmt = g_a2dp.enc_cfg.format;
 	u32 sr = 0;
 
-	/* Per vendor q6afe.c: SBC & AAC_V2 use SLIMBUS_7_RX backend rate (BT SampleRate) */
+	/* MARTINI_A2DP_TRUE_CODEC_RATE: read true AAC/SBC encoder sample rate so
+	 * ADM and AFE_PARAM_ID_PORT_MEDIA_TYPE receive 44.1kHz while physical SLIMbus
+	 * transport runs on valid 48kHz-family root frequency.
+	 */
 	switch (fmt) {
+	case ASM_MEDIA_FMT_SBC:
+		sr = g_a2dp.enc_cfg.data.sbc_config.sample_rate;
+		break;
+	case ASM_MEDIA_FMT_AAC_V2:
+		sr = g_a2dp.enc_cfg.data.aac_config.aac_cfg.sample_rate;
+		break;
 	case ASM_MEDIA_FMT_LDAC:
 		sr = g_a2dp.enc_cfg.data.ldac_config.custom_config.sample_rate;
 		break;
@@ -184,6 +193,7 @@ int q6afe_bt_a2dp_post_cfg(struct q6afe_port *port, u16 port_id,
 		ret = 0;
 	}
 
+	/* MARTINI_A2DP_STOCK_SM8350_V3: exact match to OnePlus SM8350 oss_q6afe.c */
 	/* 1. Encoder format ID */
 	ret = q6afe_port_set_param_v3(port, &format,
 				      AFE_ENCODER_PARAM_ID_ENC_FMT_ID,
@@ -219,16 +229,9 @@ int q6afe_bt_a2dp_post_cfg(struct q6afe_port *port, u16 port_id,
 					      AFE_ENCODER_PARAM_ID_ENC_CFG_BLK,
 					      AFE_MODULE_ID_ENCODER,
 					      enc_blk_psize);
-		if (ret && format == ASM_MEDIA_FMT_AAC_V2) {
-			enc_blk->enc_cfg_blk_size = sizeof(struct asm_aac_enc_cfg_v2_t);
-			enc_blk_psize = sizeof(uint32_t) + sizeof(struct asm_aac_enc_cfg_v2_t);
-			ret = q6afe_port_set_param_v3(port, enc_blk,
-						      AFE_ENCODER_PARAM_ID_ENC_CFG_BLK,
-						      AFE_MODULE_ID_ENCODER,
-						      enc_blk_psize);
-		}
 		if (ret) {
-			pr_err("q6afe-bt-a2dp: ENC_CFG_BLK failed (%d)\n", ret);
+			pr_err("q6afe-bt-a2dp: ENC_CFG_BLK sz=%u failed (%d)\n",
+			       enc_blk->enc_cfg_blk_size, ret);
 			goto out;
 		}
 	}
@@ -244,7 +247,8 @@ int q6afe_bt_a2dp_post_cfg(struct q6afe_port *port, u16 port_id,
 						      AFE_MODULE_ID_ENCODER,
 						      sizeof(fc));
 			if (ret)
-				pr_warn("q6afe-bt-a2dp: AAC frame_ctl failed (%d)\n", ret);
+				pr_warn("q6afe-bt-a2dp: AAC frame_ctl (%u,%u) failed (%d)\n",
+					fc.ctl_type, fc.ctl_value, ret);
 		}
 		if (g_a2dp.enc_cfg.data.aac_config.frame_ctl_v2.ctl_value > 0) {
 			fc = g_a2dp.enc_cfg.data.aac_config.frame_ctl_v2;
@@ -253,7 +257,8 @@ int q6afe_bt_a2dp_post_cfg(struct q6afe_port *port, u16 port_id,
 						      AFE_MODULE_ID_ENCODER,
 						      sizeof(fc));
 			if (ret)
-				pr_warn("q6afe-bt-a2dp: AAC frame_ctl_v2 failed (%d)\n", ret);
+				pr_warn("q6afe-bt-a2dp: AAC frame_ctl_v2 (%u,%u) failed (%d)\n",
+					fc.ctl_type, fc.ctl_value, ret);
 		}
 		ret = 0;
 	} else if (format == ASM_MEDIA_FMT_APTX) {
@@ -324,9 +329,9 @@ int q6afe_bt_a2dp_post_cfg(struct q6afe_port *port, u16 port_id,
 	if (ret)
 		pr_err("q6afe-bt-a2dp: PORT_MEDIA_TYPE failed (%d)\n", ret);
 	else
-		pr_info("q6afe-bt-a2dp: configured fmt=0x%x rate=%u ch=%u bw=%u\n",
-			format, media_type.sample_rate,
-			media_type.num_channels, media_type.bit_width);
+		pr_info("q6afe-bt-a2dp: configured v3 fmt=0x%x blk=%u rate=%u ch=%u bw=%u slim_sr=%u\n",
+			format, enc_blk->enc_cfg_blk_size, media_type.sample_rate,
+			media_type.num_channels, media_type.bit_width, slim_sample_rate);
 
 out:
 	kfree(enc_blk);

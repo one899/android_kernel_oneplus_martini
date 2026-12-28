@@ -1769,12 +1769,25 @@ int q6afe_port_start(struct q6afe_port *port)
 	int pkt_size;
 	void *p;
 
-	if (param_id == AFE_PARAM_ID_SLIMBUS_CONFIG)
+	if (param_id == AFE_PARAM_ID_SLIMBUS_CONFIG) {
 		q6afe_bt_a2dp_pre_start(port_id, &port->port_cfg.slim_cfg.data_format);
+		if (port_id == 0x400e) /* MARTINI_SLIM7_START_LOG */
+			dev_info(afe->dev, "SLIMBUS_7_RX cfg: sr=%u bw=%u ch=%u fmt=%u ch0=%u\n",
+				 port->port_cfg.slim_cfg.sample_rate,
+				 port->port_cfg.slim_cfg.bit_width,
+				 port->port_cfg.slim_cfg.num_channels,
+				 port->port_cfg.slim_cfg.data_format,
+				 port->port_cfg.slim_cfg.shared_ch_mapping[0]);
+	}
 
-	ret  = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
-				       AFE_MODULE_AUDIO_DEV_INTERFACE,
-				       sizeof(port->port_cfg));
+	if (port_id == 0x400e && q6afe_bt_a2dp_is_configured()) /* MARTINI_SLIM7_CFG_V3 */
+		ret = q6afe_port_set_param_v3(port, &port->port_cfg, param_id,
+					      AFE_MODULE_AUDIO_DEV_INTERFACE,
+					      sizeof(port->port_cfg));
+	else
+		ret = q6afe_port_set_param_v2(port, &port->port_cfg, param_id,
+					      AFE_MODULE_AUDIO_DEV_INTERFACE,
+					      sizeof(port->port_cfg));
 	if (ret) {
 		dev_err(afe->dev, "AFE enable for port 0x%x failed %d\n",
 			port_id, ret);

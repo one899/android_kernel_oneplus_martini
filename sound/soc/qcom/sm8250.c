@@ -79,9 +79,13 @@ static int sm8250_be_hw_params_fixup(struct snd_soc_pcm_runtime *rtd,
 	struct snd_mask *fmt = hw_param_mask(params, SNDRV_PCM_HW_PARAM_FORMAT);
 
 	if (cpu_dai->id == SLIMBUS_7_RX) {
-		rate->min = rate->max = q6afe_bt_a2dp_is_configured() ?
+		/* MARTINI_SLIM7_TRUE_RATE: stock SM8350 runs SLIMBUS_7_RX at true codec rate
+		 * (44.1k/48k/88.2k/96k) via Port 17 (RX_A2P) + SLIM_PROTO_PUSH (11025Hz base).
+		 */
+		unsigned int sr = q6afe_bt_a2dp_is_configured() ?
 			q6afe_bt_a2dp_get_sample_rate(martini_bt_rate_rx) :
 			martini_bt_rate_rx;
+		rate->min = rate->max = sr;
 		channels->min = channels->max = 1;
 		snd_mask_set_format(fmt, SNDRV_PCM_FORMAT_S16_LE);
 		return 0;

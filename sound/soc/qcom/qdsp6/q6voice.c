@@ -129,6 +129,7 @@ struct q6voice_mute_v2_pkt {
 } __packed;
 
 bool q6voice_tx_active;
+EXPORT_SYMBOL_GPL(q6voice_tx_active);
 
 static struct q6voice_apr_svc g_mvm;
 static struct q6voice_apr_svc g_cvs;
