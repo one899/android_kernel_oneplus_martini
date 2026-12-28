@@ -16,6 +16,7 @@
 
 #include <linux/backlight.h>
 #include <linux/delay.h>
+#include <linux/jiffies.h>
 #include <linux/gpio/consumer.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -89,6 +90,66 @@ static const struct ams662zs01_hbm_command ams662zs01_hbm_exit[] = {
 	{ 3, true,   0, { 0xf0, 0xa5, 0xa5 } },
 };
 
+static const struct ams662zs01_hbm_command ams662zs01_fod_hbm_enter[] = {
+	{ 3, true,   0, { 0xf0, 0x5a, 0x5a } },
+	{ 3, false,  0, { 0x91, 0x02, 0x00 } },
+	{ 3, false,  0, { 0xb0, 0x02, 0x90 } },
+	{ 2, false,  0, { 0x90, 0x1c } },
+	{ 2, false,  0, { 0x53, 0xe0 } },
+	{ 3, true,   0, { 0x51, 0x0b, 0xff } },
+	{ 3, true,   0, { 0xf0, 0xa5, 0xa5 } },
+};
+
+static const struct ams662zs01_hbm_command ams662zs01_fod_hbm_exit[] = {
+	{ 3, true,   0, { 0xf0, 0x5a, 0x5a } },
+	{ 2, false,  0, { 0x53, 0x20 } },
+	{ 3, false,  0, { 0x91, 0x02, 0x01 } },
+	{ 3, false,  0, { 0xb0, 0x02, 0x90 } },
+	{ 2, false,  0, { 0x90, 0x18 } },
+	{ 3, true,   0, { 0xf0, 0xa5, 0xa5 } },
+};
+
+static int ams662zs01_fod_hbm_switch(struct mipi_dsi_device *dsi, bool high)
+{
+	const struct ams662zs01_hbm_command *table = high ?
+		ams662zs01_fod_hbm_enter : ams662zs01_fod_hbm_exit;
+	unsigned int count = high ? ARRAY_SIZE(ams662zs01_fod_hbm_enter) :
+		ARRAY_SIZE(ams662zs01_fod_hbm_exit);
+	struct mipi_dsi_msg msgs[ARRAY_SIZE(ams662zs01_fod_hbm_enter)];
+	unsigned int i, group_len = 0;
+	int ret;
+
+	for (i = 0; i < count; i++) {
+		const struct ams662zs01_hbm_command *cmd = &table[i];
+
+		msgs[group_len++] = (struct mipi_dsi_msg) {
+			.channel = dsi->channel,
+			.type = MIPI_DSI_DCS_LONG_WRITE,
+			.flags = MIPI_DSI_MSG_USE_LPM,
+			.tx_buf = cmd->data,
+			.tx_len = cmd->len,
+		};
+		if (!cmd->last)
+			continue;
+
+		ret = msm_dsi_martini_transfer_lp_group(dsi->host, msgs, group_len);
+		if (ret) {
+			if (ret != -EOPNOTSUPP) {
+				const u8 lock[] = { 0xf0, 0xa5, 0xa5 };
+
+				msgs[0].tx_buf = lock;
+				msgs[0].tx_len = sizeof(lock);
+				msm_dsi_martini_transfer_lp_group(dsi->host, msgs, 1);
+			}
+			return ret;
+		}
+		group_len = 0;
+		if (cmd->wait_ms)
+			msleep(cmd->wait_ms);
+	}
+	return 0;
+}
+
 static int ams662zs01_hbm_switch(struct mipi_dsi_device *dsi, bool high)
 {
 	const struct ams662zs01_hbm_command *table = high ?
@@ -139,6 +200,7 @@ struct ams662zs01 {
 	bool supports_120hz;
 	bool refresh_120hz;
 	bool refresh_pending;
+	unsigned long last_refresh_jiffies;
 	bool in_aod;
 	bool aod_exit_pending;
 	bool fod_hbm_active;
@@ -905,11 +967,14 @@ int ams662zs01_set_seed(u32 mode)
 		table = ams662zs01_seed_0_cmds;
 		count = ARRAY_SIZE(ams662zs01_seed_0_cmds);
 		break;
+	case 1:
+	case 3:
 	case 101:
 	case 103:
 		table = ams662zs01_seed_1_cmds;
 		count = ARRAY_SIZE(ams662zs01_seed_1_cmds);
 		break;
+	case 2:
 	case 102:
 		table = ams662zs01_seed_2_cmds;
 		count = ARRAY_SIZE(ams662zs01_seed_2_cmds);
@@ -1156,13 +1221,13 @@ int ams662zs01_set_hbm(bool on)
 				ams662zs01_send_dcs_table(dsi, ams662zs01_nolp_cmds,
 							  ARRAY_SIZE(ams662zs01_nolp_cmds));
 			if (bl > 0 && ctx->brightness_range != AMS662ZS01_RANGE_HIGH) {
-				ret = ams662zs01_hbm_switch(dsi, true);
+				ret = ams662zs01_fod_hbm_switch(dsi, true);
 				if (!ret)
 					ctx->brightness_range = AMS662ZS01_RANGE_HIGH;
 			}
 		} else if (ctx->in_aod) {
 			if (ctx->brightness_range != AMS662ZS01_RANGE_NORMAL) {
-				ret = ams662zs01_hbm_switch(dsi, false);
+				ret = ams662zs01_fod_hbm_switch(dsi, false);
 				if (!ret)
 					ctx->brightness_range = AMS662ZS01_RANGE_NORMAL;
 			}
@@ -1170,7 +1235,7 @@ int ams662zs01_set_hbm(bool on)
 				ams662zs01_apply_aod_locked(dsi, ctx);
 		} else if (ctx->stock_hbm && bl > AMS662ZS01_NORMAL_MAX_BRIGHTNESS) {
 			if (ctx->brightness_range != AMS662ZS01_RANGE_HIGH) {
-				ret = ams662zs01_hbm_switch(dsi, true);
+				ret = ams662zs01_fod_hbm_switch(dsi, true);
 				if (!ret)
 					ctx->brightness_range = AMS662ZS01_RANGE_HIGH;
 			}
@@ -1178,7 +1243,7 @@ int ams662zs01_set_hbm(bool on)
 				ams662zs01_write_brightness(dsi, bl);
 		} else {
 			if (ctx->brightness_range != AMS662ZS01_RANGE_NORMAL) {
-				ret = ams662zs01_hbm_switch(dsi, false);
+				ret = ams662zs01_fod_hbm_switch(dsi, false);
 				if (!ret)
 					ctx->brightness_range = AMS662ZS01_RANGE_NORMAL;
 			}
@@ -1222,10 +1287,21 @@ int ams662zs01_set_refresh_120(struct device_node *node, bool enabled)
 			ctx->refresh_pending = ctx->bl_ready;
 		}
 		if (ctx->refresh_pending) {
-			ret = ams662zs01_apply_refresh_locked(dsi, ctx);
-			ctx->refresh_pending = !!ret;
-			dev_info(&dsi->dev, "AMS662ZS01 live refresh=%uHz ret=%d\n",
-				 enabled ? 120 : 60, ret);
+			if (ctx->in_aod || ctx->fod_hbm_active || ctx->need_display_on) {
+				/* Defer LPM refresh write until panel leaves AOD/FOD/init */
+				ret = 0;
+			} else if (ctx->last_refresh_jiffies &&
+				   time_before(jiffies, ctx->last_refresh_jiffies + msecs_to_jiffies(150))) {
+				/* Debounce rapid VRR 60<->120Hz oscillation that causes black flicker */
+				ret = 0;
+			} else {
+				ret = ams662zs01_apply_refresh_locked(dsi, ctx);
+				ctx->refresh_pending = !!ret;
+				if (!ret)
+					ctx->last_refresh_jiffies = jiffies;
+				dev_info(&dsi->dev, "AMS662ZS01 live refresh=%uHz ret=%d\n",
+					 enabled ? 120 : 60, ret);
+			}
 		}
 		mutex_unlock(&ctx->bl_lock);
 	}
