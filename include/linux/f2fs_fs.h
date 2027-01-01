@@ -23,6 +23,7 @@
 #define NULL_ADDR		((block_t)0)	/* used as block_t addresses */
 #define NEW_ADDR		((block_t)-1)	/* used as block_t addresses */
 #define COMPRESS_ADDR		((block_t)-2)	/* used as compressed data flag */
+#define DEDUP_ADDR		((block_t)-1024)/* used as block_t addresses */
 
 #define F2FS_BLKSIZE_MASK		(F2FS_BLKSIZE - 1)
 #define F2FS_BYTES_TO_BLK(bytes)	((unsigned long long)(bytes) >> F2FS_BLKSIZE_BITS)
@@ -337,10 +338,12 @@ struct f2fs_inode {
 						/* 0 bit: chksum flag
 						 * [8,15] bits: compress level
 						 */
-			__le32 i_extra_end[0];	/* end of upstream attributes */
-			__le32 i_inner_ino;	/* ColorOS layered inode */
-			__le32 i_dedup_flags;
-			__le32 i_dedup_rsvd;
+#ifdef CONFIG_F2FS_FS_DEDUP
+			__le32 i_inner_ino;	/* for layered inode */
+			__le32 i_dedup_flags;	/* dedup file attributes */
+			__le32 i_dedup_rsvd;	/* reserved for dedup */
+#endif
+			__le32 i_extra_end[0];	/* for attribute size calculation */
 			__le32 i_oplus_extra_end[0];
 		} __packed;
 		__le32 i_addr[DEF_ADDRS_PER_INODE];	/* Pointers to data blocks */

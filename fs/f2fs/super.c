@@ -44,6 +44,34 @@
 #undef CREATE_TRACE_POINTS
 #include <trace/hooks/fs.h>
 
+#ifdef CONFIG_F2FS_FS_COMPRESSION_FIXED_OUTPUT
+#include <linux/of.h>
+static const char *compress_dedup_switch = NULL;
+
+#define COMPRESS_DEDUP_CONFIG_PATH "/soc/oplus,f2fs/compress_dedup"
+static void update_compress_dedup_switch(void)
+{
+	struct device_node *np = of_find_node_by_path(COMPRESS_DEDUP_CONFIG_PATH);
+	if (np) {
+		of_property_read_string(np, "switch", &compress_dedup_switch);
+	}
+}
+
+bool compress_dedup_enabled(void)
+{
+	return compress_dedup_switch != NULL;
+}
+
+static bool is_data_partition(struct f2fs_sb_info *sbi)
+{
+	uint64_t min_data_partition_blocks = 0x800000; // 32GB
+
+	if (le64_to_cpu(sbi->raw_super->block_count) > min_data_partition_blocks)
+		return true;
+	return false;
+}
+#endif
+
 static struct kmem_cache *f2fs_inode_cachep;
 
 #ifdef CONFIG_F2FS_FAULT_INJECTION
@@ -75,10 +103,37 @@ const char *f2fs_fault_name[FAULT_MAX] = {
 	[FAULT_VMALLOC]			= "vmalloc",
 	[FAULT_LOCK_TIMEOUT]		= "lock timeout",
 	[FAULT_SKIP_WRITE]		= "skip write",
+#ifdef CONFIG_F2FS_FS_DEDUP
+	[FAULT_DEDUP_WRITEBACK]		= "dedup writeback",
+	[FAULT_DEDUP_TRUNCATE]		= "dedup truncate",
+	[FAULT_DEDUP_FILL_INODE]	= "dedup fill inode",
+	[FAULT_DEDUP_SAME_FILE]		= "dedup same file",
+	[FAULT_DEDUP_PARAM_CHECK]	= "dedup param check",
+	[FAULT_DEDUP_CRYPT_POLICY]	= "dedup crypt policy",
+	[FAULT_DEDUP_REVOKE]		= "dedup revoke",
+	[FAULT_DEDUP_ORPHAN_INODE]	= "dedup orphan inode",
+	[FAULT_DEDUP_INIT_INNER]	= "dedup init inner",
+	[FAULT_DEDUP_HOLE]		= "dedup hole",
+	[FAULT_DEDUP_CLONE]		= "dedup clone",
+	[FAULT_DEDUP_OPEN]		= "dedup open",
+	[FAULT_DEDUP_SETXATTR]		= "dedup setxattr",
+#endif
+	[FAULT_COMPRESS_REDIRTY]	= "compress ioc redirty",
+	[FAULT_COMPRESS_WRITEBACK]	= "compress ioc writeback",
+	[FAULT_COMPRESS_RESERVE_NOSPC]	= "compress reserve nospc",
+#ifdef CONFIG_F2FS_FS_COMPRESSION
+	[FAULT_COMPRESS_VMAP]		= "compress vmap",
+#ifdef CONFIG_F2FS_FS_COMPRESSION_FIXED_OUTPUT
+	[FAULT_COMPRESS_INIT_CTX]	= "compress init ctx",
+	[FAULT_COMPRESS_PAGE_ARRAY]	= "compress page array",
+	[FAULT_COMPRESS_LOW_RATIO]	= "compress low ratio",
+	[FAULT_COMPRESS_GET_DNODE]	= "compress get dnode",
+#endif
+#endif
 };
 
 int f2fs_build_fault_attr(struct f2fs_sb_info *sbi, unsigned long rate,
-				unsigned long type, enum fault_option fo)
+				unsigned long long type, enum fault_option fo)
 {
 	struct f2fs_fault_info *ffi = &F2FS_OPTION(sbi).fault_info;
 
@@ -96,10 +151,10 @@ int f2fs_build_fault_attr(struct f2fs_sb_info *sbi, unsigned long rate,
 	}
 
 	if (fo & FAULT_TYPE) {
-		if (type >= BIT(FAULT_MAX))
+		if (type >= 1ULL << FAULT_MAX)
 			return -EINVAL;
-		ffi->inject_type = (unsigned int)type;
-		f2fs_info(sbi, "build fault injection type: 0x%lx", type);
+		ffi->inject_type = type;
+		f2fs_info(sbi, "build fault injection type: 0x%llx", type);
 	}
 
 	if (fo & FAULT_TIMEOUT) {
@@ -228,6 +283,7 @@ enum {
 	Opt_compress_chksum,
 	Opt_compress_mode,
 	Opt_compress_cache,
+	Opt_compress_layout,
 	Opt_atgc,
 	Opt_gc_merge,
 	Opt_discard_unit,
@@ -334,7 +390,7 @@ static const struct fs_parameter_spec f2fs_param_specs[] = {
 	fsparam_uid("resuid", Opt_resuid),
 	fsparam_enum("mode", Opt_mode, f2fs_param_mode),
 	fsparam_s32("fault_injection", Opt_fault_injection),
-	fsparam_u32("fault_type", Opt_fault_type),
+	fsparam_u64("fault_type", Opt_fault_type),
 	fsparam_flag_no("lazytime", Opt_lazytime),
 	fsparam_flag_no("quota", Opt_quota),
 	fsparam_flag("usrquota", Opt_usrquota),
@@ -362,6 +418,7 @@ static const struct fs_parameter_spec f2fs_param_specs[] = {
 	fsparam_flag("compress_chksum", Opt_compress_chksum),
 	fsparam_enum("compress_mode", Opt_compress_mode, f2fs_param_compress_mode),
 	fsparam_flag("compress_cache", Opt_compress_cache),
+	fsparam_string("compress_layout", Opt_compress_layout),
 	fsparam_flag("atgc", Opt_atgc),
 	fsparam_flag_no("gc_merge", Opt_gc_merge),
 	fsparam_enum("discard_unit", Opt_discard_unit, f2fs_param_discard_unit),
@@ -407,6 +464,7 @@ static match_table_t f2fs_checkpoint_tokens = {
 #define F2FS_SPEC_errors			(1 << 23)
 #define F2FS_SPEC_lookup_mode			(1 << 24)
 #define F2FS_SPEC_reserve_node			(1 << 25)
+#define F2FS_SPEC_compress_layout		(1 << 26)
 
 struct f2fs_fs_context {
 	struct f2fs_mount_info info;
@@ -950,9 +1008,9 @@ static int f2fs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 		break;
 
 	case Opt_fault_type:
-		if (result.uint_32 > BIT(FAULT_MAX))
+		if (result.uint_64 >= 1ULL << FAULT_MAX)
 			return -EINVAL;
-		F2FS_CTX_INFO(ctx).fault_info.inject_type = result.uint_32;
+		F2FS_CTX_INFO(ctx).fault_info.inject_type = result.uint_64;
 		ctx->spec_mask |= F2FS_SPEC_fault_type;
 		ctx_set_opt(ctx, F2FS_MOUNT_FAULT_INJECTION);
 		break;
@@ -1198,6 +1256,28 @@ static int f2fs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 	case Opt_compress_cache:
 		ctx_set_opt(ctx, F2FS_MOUNT_COMPRESS_CACHE);
 		break;
+	case Opt_compress_layout:
+#ifdef CONFIG_F2FS_FS_COMPRESSION_FIXED_OUTPUT
+		name = param->string;
+		if (name && !strcmp(name, "fixed-input")) {
+			F2FS_CTX_INFO(ctx).compress_layout = COMPRESS_FIXED_INPUT;
+		} else if (name && !strcmp(name, "fixed-output")) {
+			if (F2FS_CTX_INFO(ctx).compress_algorithm != COMPRESS_LZ4 ||
+			    F2FS_CTX_INFO(ctx).compress_level != 0) {
+				f2fs_err(NULL,
+					"fixed-output compress layout can only work on lz4");
+				return -EINVAL;
+			}
+			F2FS_CTX_INFO(ctx).compress_layout = COMPRESS_FIXED_OUTPUT;
+		} else {
+			f2fs_err(NULL, "Unknown compress layout");
+			return -EINVAL;
+		}
+		ctx->spec_mask |= F2FS_SPEC_compress_layout;
+#else
+		f2fs_info(NULL, "compress_layout option not supported");
+#endif
+		break;
 #else
 	case Opt_compress_algorithm:
 	case Opt_compress_log_size:
@@ -1206,6 +1286,7 @@ static int f2fs_parse_param(struct fs_context *fc, struct fs_parameter *param)
 	case Opt_compress_chksum:
 	case Opt_compress_mode:
 	case Opt_compress_cache:
+	case Opt_compress_layout:
 		f2fs_info(NULL, "compression options not supported");
 		break;
 #endif
@@ -1402,7 +1483,8 @@ static inline bool test_compression_spec(unsigned int mask)
 			| F2FS_SPEC_compress_extension
 			| F2FS_SPEC_nocompress_extension
 			| F2FS_SPEC_compress_chksum
-			| F2FS_SPEC_compress_mode);
+			| F2FS_SPEC_compress_mode
+			| F2FS_SPEC_compress_layout);
 }
 
 static inline void clear_compression_spec(struct f2fs_fs_context *ctx)
@@ -1412,7 +1494,8 @@ static inline void clear_compression_spec(struct f2fs_fs_context *ctx)
 						| F2FS_SPEC_compress_extension
 						| F2FS_SPEC_nocompress_extension
 						| F2FS_SPEC_compress_chksum
-						| F2FS_SPEC_compress_mode);
+						| F2FS_SPEC_compress_mode
+						| F2FS_SPEC_compress_layout);
 }
 
 static int f2fs_check_compression(struct fs_context *fc,
@@ -1481,6 +1564,28 @@ static int f2fs_check_compression(struct fs_context *fc,
 		f2fs_err(sbi, "new extensions conflicts with old noextensions");
 		return -EINVAL;
 	}
+#ifdef CONFIG_F2FS_FS_COMPRESSION_FIXED_OUTPUT
+	{
+		unsigned char layout, algo, level;
+
+		layout = F2FS_OPTION(sbi).compress_layout;
+		algo = F2FS_OPTION(sbi).compress_algorithm;
+		level = F2FS_OPTION(sbi).compress_level;
+		if (ctx->spec_mask & F2FS_SPEC_compress_layout)
+			layout = F2FS_CTX_INFO(ctx).compress_layout;
+		if (ctx->spec_mask & F2FS_SPEC_compress_algorithm)
+			algo = F2FS_CTX_INFO(ctx).compress_algorithm;
+		if (ctx->spec_mask & F2FS_SPEC_compress_level)
+			level = F2FS_CTX_INFO(ctx).compress_level;
+
+		if (layout == COMPRESS_FIXED_OUTPUT &&
+			(algo != COMPRESS_LZ4 || level != 0)) {
+			f2fs_err(sbi,
+				"fixed-output compress layout can only work on lz4");
+			return -EINVAL;
+		}
+	}
+#endif
 #endif
 	return 0;
 }
@@ -1687,6 +1792,9 @@ static void f2fs_apply_compression(struct fs_context *fc,
 	if (ctx->spec_mask & F2FS_SPEC_compress_mode)
 		F2FS_OPTION(sbi).compress_mode =
 					F2FS_CTX_INFO(ctx).compress_mode;
+	if (ctx->spec_mask & F2FS_SPEC_compress_layout)
+		F2FS_OPTION(sbi).compress_layout =
+					F2FS_CTX_INFO(ctx).compress_layout;
 	if (ctx->spec_mask & F2FS_SPEC_compress_extension) {
 		ctx_ext = F2FS_CTX_INFO(ctx).extensions;
 		ctx_cnt = F2FS_CTX_INFO(ctx).compress_ext_cnt;
@@ -1833,6 +1941,10 @@ static struct inode *f2fs_alloc_inode(struct super_block *sb)
 	/* Will be used by directory only */
 	fi->i_dir_level = F2FS_SB(sb)->dir_level;
 
+#ifdef CONFIG_F2FS_FS_DEDUP
+	atomic_set(&fi->inflight_read_io, 0);
+	init_waitqueue_head(&fi->dedup_wq);
+#endif
 	return &fi->vfs_inode;
 }
 
@@ -2329,7 +2441,9 @@ static inline void f2fs_show_compress_options(struct seq_file *seq,
 {
 	struct f2fs_sb_info *sbi = F2FS_SB(sb);
 	char *algtype = "";
+#ifndef CONFIG_F2FS_FS_COMPRESSION_FIXED_OUTPUT
 	int i;
+#endif
 
 	if (!f2fs_sb_has_compression(sbi))
 		return;
@@ -2356,6 +2470,7 @@ static inline void f2fs_show_compress_options(struct seq_file *seq,
 	seq_printf(seq, ",compress_log_size=%u",
 			F2FS_OPTION(sbi).compress_log_size);
 
+#ifndef CONFIG_F2FS_FS_COMPRESSION_FIXED_OUTPUT
 	for (i = 0; i < F2FS_OPTION(sbi).compress_ext_cnt; i++) {
 		seq_printf(seq, ",compress_extension=%s",
 			F2FS_OPTION(sbi).extensions[i]);
@@ -2365,6 +2480,7 @@ static inline void f2fs_show_compress_options(struct seq_file *seq,
 		seq_printf(seq, ",nocompress_extension=%s",
 			F2FS_OPTION(sbi).noextensions[i]);
 	}
+#endif
 
 	if (F2FS_OPTION(sbi).compress_chksum)
 		seq_puts(seq, ",compress_chksum");
@@ -2481,7 +2597,7 @@ static int f2fs_show_options(struct seq_file *seq, struct dentry *root)
 	if (test_opt(sbi, FAULT_INJECTION)) {
 		seq_printf(seq, ",fault_injection=%u",
 				F2FS_OPTION(sbi).fault_info.inject_rate);
-		seq_printf(seq, ",fault_type=%u",
+		seq_printf(seq, ",fault_type=%llu",
 				F2FS_OPTION(sbi).fault_info.inject_type);
 	}
 #endif
@@ -2555,6 +2671,15 @@ static int f2fs_show_options(struct seq_file *seq, struct dentry *root)
 
 static void default_options(struct f2fs_sb_info *sbi, bool remount)
 {
+#ifdef CONFIG_F2FS_FS_COMPRESSION_FIXED_OUTPUT
+	int i = 0;
+
+	if (is_data_partition(sbi) && compress_dedup_enabled()) {
+		sbi->oplus_feats = OPLUS_FEAT_COMPR;
+		sbi->oplus_feats |= OPLUS_FEAT_DEDUP;
+	}
+#endif
+
 	/* init some FS parameters */
 	if (!remount) {
 		set_opt(sbi, READ_EXTENT_CACHE);
@@ -2587,7 +2712,22 @@ static void default_options(struct f2fs_sb_info *sbi, bool remount)
 		F2FS_OPTION(sbi).compress_algorithm = COMPRESS_LZ4;
 		F2FS_OPTION(sbi).compress_log_size = MIN_COMPRESS_LOG_SIZE;
 		F2FS_OPTION(sbi).compress_ext_cnt = 0;
+#ifdef CONFIG_F2FS_FS_COMPRESSION_FIXED_OUTPUT
+		F2FS_OPTION(sbi).compress_mode = COMPR_MODE_USER;
+		if (compress_dedup_enabled()) {
+			F2FS_OPTION(sbi).compress_layout = COMPRESS_FIXED_OUTPUT;
+			strcpy(F2FS_OPTION(sbi).extensions[i++], "odex");
+			strcpy(F2FS_OPTION(sbi).extensions[i++], "vdex");
+			//strcpy(F2FS_OPTION(sbi).extensions[i++], "so");
+			//strcpy(F2FS_OPTION(sbi).extensions[i++], "dex");
+			//strcpy(F2FS_OPTION(sbi).extensions[i++], "wxapkg");
+			//strcpy(F2FS_OPTION(sbi).extensions[i++], "js");
+			F2FS_OPTION(sbi).compress_ext_cnt = (unsigned char)i;
+		}
+#else
 		F2FS_OPTION(sbi).compress_mode = COMPR_MODE_FS;
+#endif
+
 	}
 	F2FS_OPTION(sbi).bggc_mode = BGGC_MODE_ON;
 	F2FS_OPTION(sbi).memory_mode = MEMORY_MODE_NORMAL;
@@ -5637,6 +5777,10 @@ static void destroy_inodecache(void)
 static int __init init_f2fs_fs(void)
 {
 	int err;
+
+#ifdef CONFIG_F2FS_FS_COMPRESSION_FIXED_OUTPUT
+	update_compress_dedup_switch();
+#endif
 
 	err = init_inodecache();
 	if (err)
