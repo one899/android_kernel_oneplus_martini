@@ -5,6 +5,8 @@
  */
 
 #include <linux/bits.h>
+#include <linux/delay.h>
+#include <linux/input.h>
 #include <linux/i2c.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -20,7 +22,9 @@
  #define FSA4480_DEVICE_ID_REV_ID	GENMASK(2, 0)
 #define FSA4480_SWITCH_ENABLE	0x04
 #define FSA4480_SWITCH_SELECT	0x05
+#define FSA4480_SWITCH_STATUS0	0x06
 #define FSA4480_SWITCH_STATUS1	0x07
+#define FSA4480_JACK_STATUS	0x17
 #define FSA4480_SLOW_L		0x08
 #define FSA4480_SLOW_R		0x09
 #define FSA4480_SLOW_MIC	0x0a
@@ -66,7 +70,11 @@ struct fsa4480 {
 
 	u8 cur_enable;
 	bool swap_sbu_lanes;
+	struct input_dev *jack_input;
+	bool jack_reported;
 };
+
+static struct fsa4480 *g_fsa4480;
 
 static const struct regmap_config fsa4480_regmap_config = {
 	.reg_bits = 8,
@@ -75,6 +83,20 @@ static const struct regmap_config fsa4480_regmap_config = {
 	/* Accesses only done under fsa4480->lock */
 	.disable_locking = true,
 };
+
+static void fsa4480_report_jack(struct fsa4480 *fsa, bool inserted, bool with_mic)
+{
+	if (!fsa->jack_input)
+		return;
+	if (fsa->jack_reported == inserted)
+		return;
+	input_report_switch(fsa->jack_input, SW_HEADPHONE_INSERT, inserted ? 1 : 0);
+	input_report_switch(fsa->jack_input, SW_MICROPHONE_INSERT, (inserted && with_mic) ? 1 : 0);
+	input_sync(fsa->jack_input);
+	fsa->jack_reported = inserted;
+	dev_info(&fsa->client->dev, "fsa4480_report_jack: inserted=%d mic=%d\n",
+		 inserted, with_mic);
+}
 
 static int fsa4480_set(struct fsa4480 *fsa)
 {
@@ -132,9 +154,24 @@ static int fsa4480_set(struct fsa4480 *fsa)
 	regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, enable);
 
 	/* Start AUDIO JACK DETECTION to setup MIC, AGND & Sense muxes */
-	if (enable & FSA4480_ENABLE_AGND)
+	if (enable & FSA4480_ENABLE_AGND) {
+		unsigned int r04 = 0, r05 = 0, st0 = 0, st1 = 0, jst = 0;
 		regmap_write(fsa->regmap, FSA4480_FUNCTION_ENABLE,
 			     FSA4480_ENABLE_AUTO_JACK_DETECT);
+		msleep(60);
+		regmap_read(fsa->regmap, FSA4480_SWITCH_ENABLE, &r04);
+		regmap_read(fsa->regmap, FSA4480_SWITCH_SELECT, &r05);
+		regmap_read(fsa->regmap, FSA4480_SWITCH_STATUS0, &st0);
+		regmap_read(fsa->regmap, FSA4480_SWITCH_STATUS1, &st1);
+		regmap_read(fsa->regmap, FSA4480_JACK_STATUS, &jst);
+		dev_info(&fsa->client->dev,
+			 "fsa4480_set AUDIO(auto): orient=%d r04=0x%02x r05=0x%02x st0=0x%02x st1=0x%02x jack=0x%02x\n",
+			 fsa->orientation, r04, r05, st0, st1, jst);
+		/* Report 4-pole headset when 4-pole detected (jack=0x08/0x04) or default to headset */
+		fsa4480_report_jack(fsa, true, (jst != 0x02));
+	} else if (fsa->jack_reported) {
+		fsa4480_report_jack(fsa, false, false);
+	}
 
 	if (enable & FSA4480_ENABLE_SBU) {
 		/* 15us to allow the SBU switch to turn on again */
@@ -145,6 +182,82 @@ static int fsa4480_set(struct fsa4480 *fsa)
 
 	return 0;
 }
+
+int fsa4480_swap_gnd_mic(void);
+int fsa4480_swap_gnd_mic(void)
+{
+	struct fsa4480 *fsa = g_fsa4480;
+	unsigned int cur_sel = 0, st0 = 0, st1 = 0;
+	u8 new_sel;
+
+	if (!fsa || !fsa->regmap)
+		return -ENODEV;
+
+	mutex_lock(&fsa->lock);
+	if (fsa->mode != TYPEC_MODE_AUDIO) {
+		mutex_unlock(&fsa->lock);
+		return -EINVAL;
+	}
+
+	regmap_read(fsa->regmap, FSA4480_SWITCH_SELECT, &cur_sel);
+	new_sel = (cur_sel & ~(FSA4480_SEL_USB | FSA4480_SEL_SBU_REVERSE)) ^
+		  (FSA4480_SEL_SENSE | FSA4480_SEL_MIC | FSA4480_SEL_AGND);
+	regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, new_sel);
+	regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE,
+		     FSA4480_ENABLE_DEVICE | FSA4480_ENABLE_USB |
+		     FSA4480_ENABLE_SENSE | FSA4480_ENABLE_MIC |
+		     FSA4480_ENABLE_AGND);
+	usleep_range(5000, 5500);
+	regmap_read(fsa->regmap, FSA4480_SWITCH_STATUS0, &st0);
+	regmap_read(fsa->regmap, FSA4480_SWITCH_STATUS1, &st1);
+	dev_info(&fsa->client->dev,
+		 "fsa4480_swap_gnd_mic: sel 0x%02x->0x%02x st0=0x%02x st1=0x%02x\n",
+		 cur_sel, new_sel, st0, st1);
+	mutex_unlock(&fsa->lock);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(fsa4480_swap_gnd_mic);
+
+static ssize_t fsa_ctrl_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct fsa4480 *fsa = dev_get_drvdata(dev);
+	unsigned int r04 = 0, r05 = 0, st0 = 0, st1 = 0, r12 = 0, jst = 0;
+
+	mutex_lock(&fsa->lock);
+	regmap_read(fsa->regmap, FSA4480_SWITCH_ENABLE, &r04);
+	regmap_read(fsa->regmap, FSA4480_SWITCH_SELECT, &r05);
+	regmap_read(fsa->regmap, FSA4480_SWITCH_STATUS0, &st0);
+	regmap_read(fsa->regmap, FSA4480_SWITCH_STATUS1, &st1);
+	regmap_read(fsa->regmap, FSA4480_FUNCTION_ENABLE, &r12);
+	regmap_read(fsa->regmap, FSA4480_JACK_STATUS, &jst);
+	mutex_unlock(&fsa->lock);
+	return sysfs_emit(buf, "mode=%lu orient=%d r04=0x%02x r05=0x%02x st0=0x%02x st1=0x%02x r12=0x%02x jack=0x%02x\n",
+			  fsa->mode, fsa->orientation, r04, r05, st0, st1, r12, jst);
+}
+
+static ssize_t fsa_ctrl_store(struct device *dev, struct device_attribute *attr, const char *buf, size_t count)
+{
+	struct fsa4480 *fsa = dev_get_drvdata(dev);
+
+	if (sysfs_streq(buf, "swap")) {
+		fsa4480_swap_gnd_mic();
+	} else if (sysfs_streq(buf, "auto")) {
+		mutex_lock(&fsa->lock);
+		regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, 0x00);
+		regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE,
+			     FSA4480_ENABLE_DEVICE | FSA4480_ENABLE_USB | FSA4480_ENABLE_AGND);
+		regmap_write(fsa->regmap, FSA4480_FUNCTION_ENABLE, FSA4480_ENABLE_AUTO_JACK_DETECT);
+		mutex_unlock(&fsa->lock);
+	} else if (sysfs_streq(buf, "sel0") || sysfs_streq(buf, "sel7")) {
+		u8 sel = sysfs_streq(buf, "sel7") ? 0x07 : 0x00;
+		mutex_lock(&fsa->lock);
+		regmap_write(fsa->regmap, FSA4480_SWITCH_SELECT, sel);
+		regmap_write(fsa->regmap, FSA4480_SWITCH_ENABLE, 0x9f);
+		mutex_unlock(&fsa->lock);
+	}
+	return count;
+}
+static DEVICE_ATTR_RW(fsa_ctrl);
 
 static int fsa4480_switch_set(struct typec_switch_dev *sw,
 			      enum typec_orientation orientation)
@@ -282,7 +395,7 @@ static int fsa4480_probe(struct i2c_client *client)
 	if (ret)
 		return dev_err_probe(dev, -ENODEV, "FSA4480 not found\n");
 
-	dev_dbg(dev, "Found FSA4480 v%lu.%lu (Vendor ID = %lu)\n",
+	dev_info(dev, "Found FSA4480 id=0x%02x v%lu.%lu (Vendor ID = %lu)\n", val,
 		FIELD_GET(FSA4480_DEVICE_ID_VERSION_ID, val),
 		FIELD_GET(FSA4480_DEVICE_ID_REV_ID, val),
 		FIELD_GET(FSA4480_DEVICE_ID_VENDOR_ID, val));
@@ -324,12 +437,29 @@ static int fsa4480_probe(struct i2c_client *client)
 	}
 
 	i2c_set_clientdata(client, fsa);
+	g_fsa4480 = fsa;
+	device_create_file(dev, &dev_attr_fsa_ctrl);
+	fsa->jack_input = devm_input_allocate_device(dev);
+	if (fsa->jack_input) {
+		fsa->jack_input->name = "martini-usbc-headset-jack";
+		fsa->jack_input->phys = "fsa4480/input0";
+		fsa->jack_input->id.bustype = BUS_I2C;
+		input_set_capability(fsa->jack_input, EV_SW, SW_HEADPHONE_INSERT);
+		input_set_capability(fsa->jack_input, EV_SW, SW_MICROPHONE_INSERT);
+		if (input_register_device(fsa->jack_input)) {
+			dev_warn(dev, "failed to register headset jack input device\n");
+			fsa->jack_input = NULL;
+		}
+	}
 	return 0;
 }
 
 static void fsa4480_remove(struct i2c_client *client)
 {
 	struct fsa4480 *fsa = i2c_get_clientdata(client);
+	device_remove_file(&client->dev, &dev_attr_fsa_ctrl);
+	if (g_fsa4480 == fsa)
+		g_fsa4480 = NULL;
 
 	typec_mux_unregister(fsa->mux);
 	typec_switch_unregister(fsa->sw);

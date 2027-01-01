@@ -3185,6 +3185,8 @@ static const struct snd_soc_component_driver soc_codec_dev_wcd938x = {
 	.endianness = 1,
 };
 
+extern int fsa4480_swap_gnd_mic(void);
+
 static bool wcd938x_swap_gnd_mic(struct snd_soc_component *component)
 {
 	struct wcd938x_priv *wcd938x = snd_soc_component_get_drvdata(component);
@@ -3202,8 +3204,20 @@ static bool wcd938x_swap_gnd_mic(struct snd_soc_component *component)
 			return false;
 		}
 		wcd938x->mux_setup_done = true;
-	} else {
+	} else if (wcd938x->us_euro_gpio) {
 		gpiod_set_value(wcd938x->us_euro_gpio, !wcd938x->mux_state);
+	} else {
+		int (*swap_fn)(void) = symbol_get(fsa4480_swap_gnd_mic);
+		if (!swap_fn) {
+			dev_err(dev, "fsa4480_swap_gnd_mic symbol not available\n");
+			return false;
+		}
+		ret = swap_fn();
+		symbol_put(fsa4480_swap_gnd_mic);
+		if (ret < 0) {
+			dev_err(dev, "fsa4480_swap_gnd_mic failed: %d\n", ret);
+			return false;
+		}
 	}
 
 	wcd938x->mux_state = !wcd938x->mux_state;
