@@ -23,7 +23,7 @@
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
-#include "/root/.cache/colorarchive/martini-618/r418-display/src/drivers/input/touchscreen/synaptics-tcm-oncell-protocol.h"
+#include "synaptics-tcm-oncell-protocol.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/martini_touch.h>
@@ -87,6 +87,12 @@ struct s3908 {
 	unsigned long dt_last_tap_jiffies;
 	u16 dt_down_x, dt_down_y;
 	u16 dt_last_x, dt_last_y;
+	u16 stroke_x[64];
+	u16 stroke_y[64];
+	u8 stroke_n;
+	bool two_active;
+	u16 two_y_start;
+	u16 two_y_end;
 };
 
 
@@ -103,6 +109,9 @@ static u32 g_tp_direction;
 static u32 g_tp_double_tap;
 static u32 g_tp_fp_enable = 1;
 static u16 g_tp_last_x, g_tp_last_y;
+static u32 g_tp_gesture_id;
+static u16 g_tp_gpts[12];
+static u32 g_tp_gclock = 1;
 
 static int s3908_command(struct s3908 *ts, u8 cmd, const u8 *payload, size_t len);
 
@@ -221,7 +230,15 @@ DEFINE_TP_PROC_U32(fp_enable, g_tp_fp_enable, 0, 0);
 
 static int tp_coordinate_show(struct seq_file *m, void *v)
 {
-	seq_printf(m, "0,%u:%u,0:0,0:0,0:0,0:0,0:0\n", g_tp_last_x, g_tp_last_y);
+	seq_printf(m, "%u,%u:%u,%u:%u,%u:%u,%u:%u,%u:%u,%u:%u,%u\n",
+		   g_tp_gesture_id,
+		   g_tp_gpts[0], g_tp_gpts[1],
+		   g_tp_gpts[2], g_tp_gpts[3],
+		   g_tp_gpts[4], g_tp_gpts[5],
+		   g_tp_gpts[6], g_tp_gpts[7],
+		   g_tp_gpts[8], g_tp_gpts[9],
+		   g_tp_gpts[10], g_tp_gpts[11],
+		   g_tp_gclock);
 	return 0;
 }
 static int tp_coordinate_open(struct inode *inode, struct file *file)
@@ -598,22 +615,181 @@ static void s3908_reset(struct s3908 *ts)
 static void s3908_recover(struct work_struct *work)
 {
 	struct s3908 *ts = container_of(work, struct s3908, recovery);
-	int ret;
+	int ret = -EIO;
+	int attempt;
 
 	mutex_lock(&ts->lock);
 	if (ts->stopping)
 		goto out;
 	s3908_release_contacts(ts);
-	s3908_reset(ts);
-	ret = s3908_configure(ts);
+	for (attempt = 0; attempt < 5; attempt++) {
+		s3908_reset(ts);
+		ret = s3908_configure(ts);
+		if (!ret)
+			break;
+		dev_err(&ts->client->dev, "TCM recovery attempt %d/5 failed: %d\n",
+			attempt + 1, ret);
+		msleep(50 * (attempt + 1));
+		if (ts->stopping)
+			goto out;
+	}
 	if (ret) {
-		dev_err(&ts->client->dev, "TCM recovery failed: %d\n", ret);
+		dev_err(&ts->client->dev, "TCM recovery failed after 5 attempts: %d\n", ret);
 		goto out;
 	}
 	ts->irq_stopped = false;
 	enable_irq(ts->client->irq);
 out:
 	mutex_unlock(&ts->lock);
+}
+
+static u32 s3908_classify_stroke(struct s3908 *ts, u16 *out_pts, u32 *out_cw)
+{
+	int n = ts->stroke_n;
+	int min_x = ts->stroke_x[0], max_x = ts->stroke_x[0];
+	int min_y = ts->stroke_y[0], max_y = ts->stroke_y[0];
+	int sx = ts->stroke_x[0], sy = ts->stroke_y[0];
+	int ex = ts->stroke_x[n - 1], ey = ts->stroke_y[n - 1];
+	int w, h, span, se_dx, se_dy, i;
+	int scale_x = ts->max_x > 2000 ? (ts->max_x / 1080) : 1;
+	int scale_y = ts->max_y > 4000 ? (ts->max_y / 2400) : 1;
+
+	if (n < 4)
+		return 0;
+	if (scale_x < 1)
+		scale_x = 1;
+	if (scale_y < 1)
+		scale_y = 1;
+
+	for (i = 1; i < n; i++) {
+		if (ts->stroke_x[i] < min_x)
+			min_x = ts->stroke_x[i];
+		if (ts->stroke_x[i] > max_x)
+			max_x = ts->stroke_x[i];
+		if (ts->stroke_y[i] < min_y)
+			min_y = ts->stroke_y[i];
+		if (ts->stroke_y[i] > max_y)
+			max_y = ts->stroke_y[i];
+	}
+	w = max_x - min_x;
+	h = max_y - min_y;
+	span = max(w, h);
+	if (span < 1200)
+		return 0;
+
+	out_pts[0] = sx / scale_x;
+	out_pts[1] = sy / scale_y;
+	out_pts[2] = ex / scale_x;
+	out_pts[3] = ey / scale_y;
+	out_pts[4] = min_x / scale_x;
+	out_pts[5] = min_y / scale_y;
+	out_pts[6] = max_x / scale_x;
+	out_pts[7] = max_y / scale_y;
+	out_pts[8] = ((min_x + max_x) / 2) / scale_x;
+	out_pts[9] = max_y / scale_y;
+	out_pts[10] = ((min_x + max_x) / 2) / scale_x;
+	out_pts[11] = min_y / scale_y;
+	*out_cw = 1;
+
+	/* 1) Circle 'O' (gesture_id = 6): closed loop covering all 4 quadrants */
+	se_dx = ex - sx;
+	if (se_dx < 0)
+		se_dx = -se_dx;
+	se_dy = ey - sy;
+	if (se_dy < 0)
+		se_dy = -se_dy;
+	if (w >= 900 && h >= 900 && se_dx < (w * 55 / 100) && se_dy < (h * 55 / 100)) {
+		int cx = (min_x + max_x) / 2, cy = (min_y + max_y) / 2;
+		u8 qmask = 0;
+
+		for (i = 0; i < n; i++) {
+			int q = ((ts->stroke_x[i] >= cx) ? 1 : 0) |
+				((ts->stroke_y[i] >= cy) ? 2 : 0);
+			qmask |= (1U << q);
+		}
+		if (qmask == 0x0f)
+			return 6;
+	}
+
+	/* 2) Count significant vertical direction legs for M (12) / W (13) */
+	if (w >= 900 && h >= 800) {
+		int dir = 0, legs = 0, first_dir = 0;
+		int ref_y = sy, thresh = h * 30 / 100;
+
+		if (thresh < 350)
+			thresh = 350;
+		for (i = 1; i < n; i++) {
+			int dy = (int)ts->stroke_y[i] - ref_y;
+
+			if (dir == 0) {
+				if (dy >= thresh) {
+					dir = 1;
+					first_dir = 1;
+					legs = 1;
+					ref_y = ts->stroke_y[i];
+				} else if (dy <= -thresh) {
+					dir = -1;
+					first_dir = -1;
+					legs = 1;
+					ref_y = ts->stroke_y[i];
+				}
+			} else if (dir == 1) {
+				if (ts->stroke_y[i] > ref_y)
+					ref_y = ts->stroke_y[i];
+				else if (ref_y - (int)ts->stroke_y[i] >= thresh) {
+					dir = -1;
+					legs++;
+					ref_y = ts->stroke_y[i];
+				}
+			} else {
+				if (ts->stroke_y[i] < ref_y)
+					ref_y = ts->stroke_y[i];
+				else if ((int)ts->stroke_y[i] - ref_y >= thresh) {
+					dir = 1;
+					legs++;
+					ref_y = ts->stroke_y[i];
+				}
+			}
+		}
+		if (legs >= 4)
+			return (first_dir == -1) ? 12 : 13; /* M=12, W=13 */
+	}
+
+	/* 3) V (UpVee=2) and ^ (DownVee=3) */
+	if (h >= 900 && w >= 600) {
+		int margin_y = h * 45 / 100;
+
+		if (max_y - sy >= margin_y && max_y - ey >= margin_y)
+			return 2; /* V -> UpVee */
+		if (sy - min_y >= margin_y && ey - min_y >= margin_y)
+			return 3; /* ^ -> DownVee */
+	}
+
+	/* 4) > (LeftVee=4) and < (RightVee=5) */
+	if (w >= 900 && h >= 600) {
+		int margin_x = w * 45 / 100;
+
+		if (max_x - sx >= margin_x && max_x - ex >= margin_x)
+			return 4; /* > -> LeftVee */
+		if (sx - min_x >= margin_x && ex - min_x >= margin_x)
+			return 5; /* < -> RightVee */
+	}
+
+	return 0;
+}
+
+static void s3908_report_black_gesture(struct s3908 *ts, u32 gid,
+				       const u16 *pts, u32 cw)
+{
+	g_tp_gesture_id = gid;
+	memcpy(g_tp_gpts, pts, sizeof(g_tp_gpts));
+	g_tp_gclock = cw;
+	dev_info(&ts->client->dev, "TCM black gesture=%u\n", gid);
+	pm_wakeup_dev_event(&ts->client->dev, 1000, false);
+	input_report_key(ts->input, KEY_F4, 1);
+	input_sync(ts->input);
+	input_report_key(ts->input, KEY_F4, 0);
+	input_sync(ts->input);
 }
 
 static irqreturn_t s3908_irq(int irq, void *data)
@@ -646,6 +822,7 @@ static irqreturn_t s3908_irq(int irq, void *data)
 		if (screen_off) {
 			int active_cnt = 0;
 			u16 fx = 0, fy = 0;
+			u32 y_sum = 0;
 
 			for (i = 0; i < ret; i++) {
 				if (contacts[i].classification == 1 || contacts[i].classification == 2) {
@@ -653,40 +830,97 @@ static irqreturn_t s3908_irq(int irq, void *data)
 						fx = contacts[i].x;
 						fy = contacts[i].y;
 					}
+					y_sum += contacts[i].y;
 					active_cnt++;
 				}
 			}
-			if (active_cnt == 1 && !ts->dt_down) {
-				ts->dt_down = true;
-				ts->dt_down_jiffies = jiffies;
-				ts->dt_down_x = fx;
-				ts->dt_down_y = fy;
-			} else if (active_cnt > 1) {
+			if (active_cnt == 1) {
+				if (!ts->dt_down) {
+					ts->dt_down = true;
+					ts->dt_down_jiffies = jiffies;
+					ts->dt_down_x = fx;
+					ts->dt_down_y = fy;
+					ts->stroke_x[0] = fx;
+					ts->stroke_y[0] = fy;
+					ts->stroke_n = 1;
+				} else if (ts->stroke_n < ARRAY_SIZE(ts->stroke_x)) {
+					int lx = ts->stroke_x[ts->stroke_n - 1];
+					int ly = ts->stroke_y[ts->stroke_n - 1];
+					int ddx = (int)fx - lx;
+					int ddy = (int)fy - ly;
+
+					if (ddx < 0)
+						ddx = -ddx;
+					if (ddy < 0)
+						ddy = -ddy;
+					if (ddx + ddy >= 160) {
+						ts->stroke_x[ts->stroke_n] = fx;
+						ts->stroke_y[ts->stroke_n] = fy;
+						ts->stroke_n++;
+					}
+				}
+			} else if (active_cnt == 2) {
+				u16 avg_y = (u16)(y_sum / 2);
+
 				ts->dt_down = false;
 				ts->dt_has_first_tap = false;
-			} else if (active_cnt == 0 && ts->dt_down) {
+				ts->stroke_n = 0;
+				if (!ts->two_active) {
+					ts->two_active = true;
+					ts->two_y_start = avg_y;
+				}
+				ts->two_y_end = avg_y;
+			} else if (active_cnt > 2) {
 				ts->dt_down = false;
-				if (time_before_eq(jiffies, ts->dt_down_jiffies + msecs_to_jiffies(300))) {
-					int dx = (int)ts->dt_down_x - (int)ts->dt_last_x;
-					int dy = (int)ts->dt_down_y - (int)ts->dt_last_y;
-					if (dx < 0) dx = -dx;
-					if (dy < 0) dy = -dy;
-					if (ts->dt_has_first_tap &&
-					    time_before_eq(jiffies, ts->dt_last_tap_jiffies + msecs_to_jiffies(600)) &&
-					    dx < 1600 && dy < 1600) {
+				ts->dt_has_first_tap = false;
+				ts->stroke_n = 0;
+				ts->two_active = false;
+			} else if (active_cnt == 0) {
+				if (ts->two_active) {
+					int dy2 = (int)ts->two_y_end - (int)ts->two_y_start;
+
+					ts->two_active = false;
+					if (dy2 > 2400 || dy2 < -2400) {
+						u16 pts[12] = { 400, 600, 400, 1400, 680, 600, 680, 1400, 0, 0, 0, 0 };
+
+						s3908_report_black_gesture(ts, 7, pts, 1); /* DouSwip || */
+					}
+				} else if (ts->dt_down) {
+					u16 gpts[12] = { 0 };
+					u32 gcw = 1;
+					u32 gid = s3908_classify_stroke(ts, gpts, &gcw);
+
+					ts->dt_down = false;
+					ts->stroke_n = 0;
+					if (gid) {
 						ts->dt_has_first_tap = false;
-						g_tp_last_x = ts->dt_down_x;
-						g_tp_last_y = ts->dt_down_y;
-						pm_wakeup_dev_event(&ts->client->dev, 1000, false);
-						input_report_key(ts->input, KEY_WAKEUP, 1);
-						input_sync(ts->input);
-						input_report_key(ts->input, KEY_WAKEUP, 0);
-						input_sync(ts->input);
-					} else {
-						ts->dt_has_first_tap = true;
-						ts->dt_last_tap_jiffies = jiffies;
-						ts->dt_last_x = ts->dt_down_x;
-						ts->dt_last_y = ts->dt_down_y;
+						s3908_report_black_gesture(ts, gid, gpts, gcw);
+					} else if (time_before_eq(jiffies, ts->dt_down_jiffies + msecs_to_jiffies(300))) {
+						int dx = (int)ts->dt_down_x - (int)ts->dt_last_x;
+						int dy = (int)ts->dt_down_y - (int)ts->dt_last_y;
+
+						if (dx < 0)
+							dx = -dx;
+						if (dy < 0)
+							dy = -dy;
+						if (ts->dt_has_first_tap &&
+						    time_before_eq(jiffies, ts->dt_last_tap_jiffies + msecs_to_jiffies(600)) &&
+						    dx < 1600 && dy < 1600) {
+							ts->dt_has_first_tap = false;
+							g_tp_last_x = ts->dt_down_x;
+							g_tp_last_y = ts->dt_down_y;
+							g_tp_gesture_id = 1;
+							pm_wakeup_dev_event(&ts->client->dev, 1000, false);
+							input_report_key(ts->input, KEY_WAKEUP, 1);
+							input_sync(ts->input);
+							input_report_key(ts->input, KEY_WAKEUP, 0);
+							input_sync(ts->input);
+						} else {
+							ts->dt_has_first_tap = true;
+							ts->dt_last_tap_jiffies = jiffies;
+							ts->dt_last_x = ts->dt_down_x;
+							ts->dt_last_y = ts->dt_down_y;
+						}
 					}
 				}
 			}
@@ -694,10 +928,14 @@ static irqreturn_t s3908_irq(int irq, void *data)
 		} else {
 			ts->dt_down = false;
 			ts->dt_has_first_tap = false;
+			ts->stroke_n = 0;
+			ts->two_active = false;
 		}
 	} else {
 		ts->dt_down = false;
 		ts->dt_has_first_tap = false;
+		ts->stroke_n = 0;
+		ts->two_active = false;
 	}
 
 	if (screen_off) {
@@ -866,6 +1104,7 @@ static int s3908_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 	input_set_capability(input, EV_KEY, KEY_WAKEUP);
+	input_set_capability(input, EV_KEY, KEY_F4);
 	ret = input_register_device(input);
 	trace_s3908_probe_stage("register-input", ret, client->irq, 0, 0, 0, 0);
 	if (ret)
@@ -882,7 +1121,8 @@ static int s3908_probe(struct i2c_client *client)
 	ret = martini_tp_proc_init(ts);
 	if (ret)
 		dev_warn(dev, "touchpanel proc interface unavailable: %d\n", ret);
-	dev_info(dev, "TCM application ready: %ux%u, %u contacts\n",
+	device_disable_async_suspend(dev);
+	dev_info(dev, "TCM application ready: %ux%u, %u contacts (sync PM)\n",
 		 ts->max_x, ts->max_y, ts->max_objects);
 	return 0;
 }
@@ -911,6 +1151,7 @@ static int s3908_suspend(struct device *dev)
 		ts->dt_down = false;
 		ts->dt_has_first_tap = false;
 		mutex_unlock(&ts->lock);
+		disable_irq(ts->client->irq);
 		enable_irq_wake(ts->client->irq);
 		return 0;
 	}
@@ -939,9 +1180,16 @@ static int s3908_resume(struct device *dev)
 		ts->lpwg_active = false;
 		ts->dt_down = false;
 		ts->dt_has_first_tap = false;
-		s3908_command(ts, TCM_SET_DYNAMIC_CONFIG, payload, sizeof(payload));
+		ret = ts->irq_stopped ? -EIO :
+			s3908_command(ts, TCM_SET_DYNAMIC_CONFIG, payload, sizeof(payload));
 		mutex_unlock(&ts->lock);
-		return 0;
+		if (!ret) {
+			enable_irq(ts->client->irq);
+			return 0;
+		}
+		dev_warn(dev, "TCM lpwg resume failed (%d, irq_stopped=%d), forcing reset\n",
+			 ret, ts->irq_stopped);
+		/* Suspend reference is already held from s3908_suspend() */
 	}
 
 	mutex_lock(&ts->lock);
