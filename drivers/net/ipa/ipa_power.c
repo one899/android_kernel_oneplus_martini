@@ -179,11 +179,24 @@ static int ipa_resume(struct device *dev)
 
 	ret = pm_runtime_force_resume(dev);
 
-	/* Now that PM runtime is enabled again it's safe
-	 * to turn the IRQ back on and process any data
-	 * that was received during suspend.
+	/* r517: Ensure IPA core clock and interconnects are powered on before
+	 * re-enabling the IPA IRQ so pending modem wakeups cannot race with
+	 * unclocked IPA/GSI hardware during dpm_resume.
 	 */
-	ipa_interrupt_irq_enable(ipa);
+	if (!ret) {
+		int pm_ret = pm_runtime_resume_and_get(dev);
+
+		ipa_interrupt_irq_enable(ipa);
+		if (!pm_ret) {
+			pm_runtime_mark_last_busy(dev);
+			(void)pm_runtime_put_autosuspend(dev);
+		} else {
+			dev_warn(dev, "r517: ipa_resume pm_runtime_resume_and_get failed: %d\n",
+				 pm_ret);
+		}
+	} else {
+		ipa_interrupt_irq_enable(ipa);
+	}
 
 	return ret;
 }
