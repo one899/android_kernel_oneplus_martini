@@ -169,36 +169,18 @@ static int ipa_suspend(struct device *dev)
 	 */
 	ipa_interrupt_irq_disable(ipa);
 
-	return pm_runtime_force_suspend(dev);
+	/* r520: Keep IPA/GSI active across s2idle to isolate SM8350 warm-reset. */
+	return 0;
 }
 
 static int ipa_resume(struct device *dev)
 {
 	struct ipa *ipa = dev_get_drvdata(dev);
-	int ret;
 
-	ret = pm_runtime_force_resume(dev);
+	/* r520: IPA/GSI stayed active across s2idle; only re-enable IRQ. */
+	ipa_interrupt_irq_enable(ipa);
 
-	/* r517: Ensure IPA core clock and interconnects are powered on before
-	 * re-enabling the IPA IRQ so pending modem wakeups cannot race with
-	 * unclocked IPA/GSI hardware during dpm_resume.
-	 */
-	if (!ret) {
-		int pm_ret = pm_runtime_resume_and_get(dev);
-
-		ipa_interrupt_irq_enable(ipa);
-		if (!pm_ret) {
-			pm_runtime_mark_last_busy(dev);
-			(void)pm_runtime_put_autosuspend(dev);
-		} else {
-			dev_warn(dev, "r517: ipa_resume pm_runtime_resume_and_get failed: %d\n",
-				 pm_ret);
-		}
-	} else {
-		ipa_interrupt_irq_enable(ipa);
-	}
-
-	return ret;
+	return 0;
 }
 
 /* Return the current IPA core clock rate */
@@ -232,17 +214,8 @@ static void ipa_power_retention_exit(struct ipa_power *power)
 /* Control register retention on power collapse */
 void ipa_power_retention(struct ipa *ipa, bool enable)
 {
-	static const char fmt[] = "{ class: bcm, res: ipa_pc, val: %c }";
-	struct ipa_power *power = ipa->power;
-	int ret;
-
-	if (!power->qmp)
-		return;		/* Not needed on this platform */
-
-	ret = qmp_send(power->qmp, fmt, enable ? '1' : '0');
-	if (ret)
-		dev_err(power->dev, "error %d sending QMP %sable request\n",
-			ret, enable ? "en" : "dis");
+	/* r520: Disable AOSS ipa_pc power collapse on SM8350. */
+	return;
 }
 
 /* Initialize IPA power management */

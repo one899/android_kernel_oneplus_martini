@@ -903,6 +903,11 @@ static int ipa_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_deconfig;
 done:
+	/* r519: Keep IPA runtime-active while AP is awake to prevent async
+	 * runtime-suspend / ipa_pc races with SM8350 modem across s2idle.
+	 * System s2idle still suspends/resumes IPA via pm_runtime_force_*.
+	 */
+	pm_runtime_forbid(dev);
 	pm_runtime_mark_last_busy(dev);
 	(void)pm_runtime_put_autosuspend(dev);
 
@@ -981,6 +986,7 @@ static void ipa_remove(struct platform_device *pdev)
 	ipa_deconfig(ipa);
 out_power_put:
 	pm_runtime_put_noidle(dev);
+	pm_runtime_allow(dev);
 	ipa_smp2p_exit(ipa);
 	ipa_table_exit(ipa);
 	ipa_endpoint_exit(ipa);
